@@ -5,6 +5,7 @@ import {
   DEFAULT_DOUBLE_CLICK_MS,
   HOLD_MS,
   createGrooveGestures,
+  tapSlopPx,
   type StemMap,
   type StemName,
 } from "@stem-player-web/core";
@@ -38,7 +39,6 @@ const FOV = 26;
 // Half the frame height, in metres, kept clear around the 70 mm body.
 const FRAME_RADIUS = 0.048;
 
-const TAP_SLOP_PX = 5;
 const TURN_RAD_PER_PX = 0.009;
 // How far along a groove counts as its outer end, where a hold solos the stem.
 const SOLO_ZONE_START = 0.6;
@@ -53,6 +53,8 @@ export interface DeviceActions {
   onTap(part: ButtonName, side: PillSide): void;
   onHoldStart(part: ButtonName, side: PillSide): void;
   onHoldEnd(part: ButtonName, side: PillSide): void;
+  // A groove click was released and waits to become a mute.
+  onGrooveClick(stem: StemName): void;
   onGrooveMute(stem: StemName): void;
   onGrooveSolo(stem: StemName): void;
   onGrooveHoldStart(stem: StemName): void;
@@ -109,6 +111,9 @@ interface Gesture {
   id: number;
   x: number;
   y: number;
+  // Fixed when the press starts, so taps on a button, a groove and the
+  // background all judge movement the same way for that pointer.
+  slop: number;
   lastX: number;
   lastY: number;
   moved: boolean;
@@ -417,6 +422,7 @@ export async function createDeviceScene(
     onSolo: (stem) => actions.onGrooveSolo(stem),
     onHoldStart: (stem) => actions.onGrooveHoldStart(stem),
     onHoldEnd: (stem) => actions.onGrooveHoldEnd(stem),
+    onPendingClick: (stem) => actions.onGrooveClick(stem),
   });
   let lastBackgroundTap = -Infinity;
 
@@ -454,6 +460,7 @@ export async function createDeviceScene(
       id: e.pointerId,
       x: e.clientX,
       y: e.clientY,
+      slop: tapSlopPx(e.pointerType),
       lastX: e.clientX,
       lastY: e.clientY,
       moved: false,
@@ -506,10 +513,18 @@ export async function createDeviceScene(
     if (g.holding) return;
 
     if (!g.moved) {
-      if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < TAP_SLOP_PX) return;
+      if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < g.slop) return;
       g.moved = true;
       clearTimeout(g.holdTimer);
-      if (g.arm) grooves.drag();
+      // Motion counts from where the slop ran out, not from the press, so a
+      // touch's wider slop doesn't land as one jump in the turn or the volume.
+      g.lastX = e.clientX;
+      g.lastY = e.clientY;
+      if (g.arm) {
+        const point = surfacePoint(e, g.arm);
+        if (point) g.startAlong = point.dot(g.arm.axis);
+        grooves.drag();
+      }
       if (g.button) {
         g.button.target = 0;
         invalidate();

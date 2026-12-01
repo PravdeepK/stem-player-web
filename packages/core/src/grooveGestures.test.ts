@@ -242,3 +242,60 @@ test("triple-click: a solo, then the third click waits to mute", () => {
   timers.advance(DOUBLE);
   assert.deepEqual(events, ["solo drums", "mute drums"]);
 });
+
+function setupWithPending() {
+  const timers = fakeTimers();
+  const events: string[] = [];
+  const g = createGrooveGestures({
+    onMute: (stem) => events.push(`mute ${stem}`),
+    onSolo: (stem) => events.push(`solo ${stem}`),
+    onHoldStart: (stem) => events.push(`hold ${stem}`),
+    onHoldEnd: (stem) => events.push(`release ${stem}`),
+    onPendingClick: (stem) => events.push(`pending ${stem}`),
+    doubleClickMs: DOUBLE,
+    timers,
+  });
+  return { g, timers, events };
+}
+
+test("a waiting click is reported on release, before its mute", () => {
+  const { g, timers, events } = setupWithPending();
+  g.down("vocals");
+  timers.advance(60);
+  assert.deepEqual(events, []);
+  g.up();
+  assert.deepEqual(events, ["pending vocals"], "straight away, inside the release");
+  timers.advance(DOUBLE);
+  assert.deepEqual(events, ["pending vocals", "mute vocals"]);
+});
+
+test("only the first click of a double-click is a waiting click", () => {
+  const { g, timers, events } = setupWithPending();
+  click(g, timers, "drums");
+  timers.advance(120);
+  click(g, timers, "drums");
+  timers.advance(2000);
+  assert.deepEqual(events, ["pending drums", "solo drums"]);
+});
+
+test("Option-click, drags and holds never wait", () => {
+  const { g, timers, events } = setupWithPending();
+  click(g, timers, "bass", { alt: true });
+  g.down("bass");
+  g.drag();
+  g.up();
+  click(g, timers, "bass", { atEnd: true }, HOLD_MS + 10);
+  timers.advance(2000);
+  assert.deepEqual(events, ["solo bass", "hold bass", "release bass"]);
+});
+
+test("a click, then a second press that drags: one waiting click and one mute", () => {
+  const { g, timers, events } = setupWithPending();
+  click(g, timers, "vocals");
+  timers.advance(120);
+  g.down("vocals");
+  g.drag();
+  g.up();
+  timers.advance(2000);
+  assert.deepEqual(events, ["pending vocals", "mute vocals"]);
+});

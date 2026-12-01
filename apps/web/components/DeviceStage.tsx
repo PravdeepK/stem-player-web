@@ -241,9 +241,13 @@ export default function DeviceStage({ mixer, busy, applyVolume, onLoadPress, onU
       tap();
       onLoadPress();
     },
+    // The tick for a mute comes here, on the click's release, not when the
+    // mute lands after the double-click wait: iOS only plays it inside the gesture.
+    grooveClick() {
+      if (isLoaded) tap();
+    },
     toggleMute(stem: StemName) {
       if (!isLoaded) return;
-      tap();
       const muted = !settings[stem].muted;
       mixer.setMute(stem, muted);
       showFlash(`${capitalize(stem)} ${muted ? "muted" : "unmuted"}`);
@@ -312,6 +316,7 @@ export default function DeviceStage({ mixer, busy, applyVolume, onLoadPress, onU
           },
           onHoldStart: (part, side) => act().holdStart(part, side === "right" ? 1 : -1),
           onHoldEnd: (part) => act().holdEnd(part),
+          onGrooveClick: () => act().grooveClick(),
           onGrooveMute: (stem) => act().toggleMute(stem),
           onGrooveSolo: (stem) => act().toggleSolo(stem),
           onGrooveHoldStart: (stem) => act().holdSolo(stem),
