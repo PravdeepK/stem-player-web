@@ -28,17 +28,17 @@ describe("parseSeparateResponse", () => {
 describe("modalSeparator", () => {
   test("posts the request with the token and reads the reply", async () => {
     const fetch = vi.fn(async () => Response.json({ ok: true, hash: HASH, cached: false }));
-    const separator = modalSeparator({ url: "https://worker.test/separate", token: "s3cret", fetch });
+    const separator = modalSeparator({ url: "https://worker.test/separate", token: "s3cret", proxyKey: "wk-1", proxySecret: "ws-1", fetch });
     await expect(separator.start(REQUEST)).resolves.toEqual({ ok: true, hash: HASH, cached: false });
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://worker.test/separate");
-    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer s3cret");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer s3cret", "Modal-Key": "wk-1", "Modal-Secret": "ws-1" });
     expect(JSON.parse(init.body as string)).toEqual(REQUEST);
   });
 
   test("passes on a refusal sent with a 200", async () => {
     const fetch = vi.fn(async () => Response.json({ ok: false, code: "too_long", message: "over 10 minutes" }));
-    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST)).resolves.toMatchObject({ ok: false, code: "too_long" });
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch }).start(REQUEST)).resolves.toMatchObject({ ok: false, code: "too_long" });
   });
 
   // The worker's error replies carry a SeparateResponse-shaped body with these statuses.
@@ -49,21 +49,21 @@ describe("modalSeparator", () => {
     [500, "write", "R2 is down"],
   ] as const)("throws on a %i, keeping its status and the body's code", async (status, code, message) => {
     const fetch = vi.fn(async () => Response.json({ ok: false, code, message }, { status }));
-    const err = await modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST).catch((e) => e);
+    const err = await modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch }).start(REQUEST).catch((e) => e);
     expect(err).toBeInstanceOf(SeparatorError);
     expect(err).toMatchObject({ status, code });
   });
 
   test("a non-200 with an unknown code fails as internal", async () => {
     const fetch = vi.fn(async () => Response.json({ ok: false, code: "nope", message: "" }, { status: 500 }));
-    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST)).rejects.toMatchObject({ status: 500, code: "internal" });
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch }).start(REQUEST)).rejects.toMatchObject({ status: 500, code: "internal" });
   });
 
   test("tells a timeout apart from a failure", async () => {
     const slow = vi.fn(async () => {
       throw new DOMException("timed out", "TimeoutError");
     });
-    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: slow }).start(REQUEST)).rejects.toThrow(SeparatorTimeout);
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch: slow }).start(REQUEST)).rejects.toThrow(SeparatorTimeout);
   });
 
   test("a deadline that cuts off the reply body is a timeout too", async () => {
@@ -75,16 +75,16 @@ describe("modalSeparator", () => {
       });
       return new Response(body, { status: 200 });
     });
-    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: cutOff }).start(REQUEST)).rejects.toThrow(SeparatorTimeout);
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch: cutOff }).start(REQUEST)).rejects.toThrow(SeparatorTimeout);
   });
 
   test("throws when the worker is down or answers nonsense", async () => {
     const down = vi.fn(async () => {
       throw new TypeError("fetch failed");
     });
-    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: down }).start(REQUEST)).rejects.toThrow(SeparatorError);
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch: down }).start(REQUEST)).rejects.toThrow(SeparatorError);
     const html = vi.fn(async () => new Response("<h1>502</h1>", { status: 502 }));
-    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: html }).start(REQUEST)).rejects.toThrow(SeparatorError);
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch: html }).start(REQUEST)).rejects.toThrow(SeparatorError);
   });
 });
 
@@ -108,7 +108,7 @@ describe("mock separator", () => {
   });
 
   test("is used everywhere but production, and production refuses rather than mock", () => {
-    const env = { SEPARATOR_URL: "https://worker.test", SEPARATOR_TOKEN: "t".repeat(64) };
+    const env = { SEPARATOR_URL: "https://worker.test", SEPARATOR_TOKEN: "t".repeat(64), SEPARATOR_PROXY_KEY: "wk-1", SEPARATOR_PROXY_SECRET: "ws-1" };
     expect(separatorFromEnv({ ...env, VERCEL_ENV: "production" })?.mock).toBe(false);
     expect(separatorFromEnv({ ...env, VERCEL_ENV: "preview" })?.mock).toBe(true);
     expect(separatorFromEnv({ SEPARATOR_URL: env.SEPARATOR_URL, VERCEL_ENV: "production" })).toBeNull();

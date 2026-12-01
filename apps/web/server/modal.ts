@@ -64,7 +64,16 @@ export function parseSeparateResponse(body: unknown): SeparateResponse | null {
 
 const stemKeys = (hash: string) => Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(hash, name)])) as StemMap<string>;
 
-export function modalSeparator({ url, token, fetch = globalThis.fetch }: { url: string; token: string; fetch?: typeof globalThis.fetch }): Separator {
+export interface ModalConfig {
+  url: string;
+  token: string;
+  // Modal's proxy auth, checked before a request reaches the endpoint at all.
+  proxyKey: string;
+  proxySecret: string;
+  fetch?: typeof globalThis.fetch;
+}
+
+export function modalSeparator({ url, token, proxyKey, proxySecret, fetch = globalThis.fetch }: ModalConfig): Separator {
   return {
     mock: false,
     async start(request, signal) {
@@ -72,7 +81,12 @@ export function modalSeparator({ url, token, fetch = globalThis.fetch }: { url: 
       try {
         res = await fetch(url, {
           method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Modal-Key": proxyKey,
+            "Modal-Secret": proxySecret,
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify(request),
           signal,
         });
@@ -144,5 +158,5 @@ export function mockJobView(job: JobStatus, now: number): JobStatus {
 export function separatorFromEnv(env: Record<string, string | undefined>, fetch?: typeof globalThis.fetch): Separator | null {
   const target = separatorTarget(env);
   if (!target) return null;
-  return target.mock ? mockSeparator : modalSeparator({ url: target.url, token: target.token, fetch });
+  return target.mock ? mockSeparator : modalSeparator({ ...target, fetch });
 }

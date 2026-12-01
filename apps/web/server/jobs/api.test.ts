@@ -319,7 +319,7 @@ describe("POST /api/jobs/:id/start", () => {
   ] as const)("a %i from the worker fails the job", async (status, bodyCode, httpStatus, error, recorded) => {
     const storage = fakeStorage();
     const workerFetch = vi.fn(async () => Response.json({ ok: false, code: bodyCode, message: "refused" }, { status }));
-    const separator = modalSeparator({ url: "https://worker.test", token: "t", fetch: workerFetch });
+    const separator = modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch: workerFetch });
     const handle = api({ storage, separator });
     const { jobId } = await createJob(handle);
     storage.objects[`uploads/${jobId}`] = SONG.size;
