@@ -21,10 +21,12 @@ export interface Separator {
 }
 
 // `status` is the worker's HTTP status, or null when it couldn't be reached.
+// `code` is the one its body gave, when it gave a valid one.
 export class SeparatorError extends Error {
   constructor(
     message: string,
     readonly status: number | null = null,
+    readonly code: SeparationErrorCode = "internal",
   ) {
     super(message);
   }
@@ -78,12 +80,14 @@ export function modalSeparator({ url, token, fetch = globalThis.fetch }: { url: 
         }
         throw new SeparatorError(`separator unreachable: ${err instanceof Error ? err.message : err}`);
       }
-      // A refusal can come back as a SeparateResponse with an error status, so
-      // the body is read either way. Any other non-200 (a bad token, the kill
-      // switch, R2 or Redis down) is an error the API records.
+      // The status decides. The worker sends every real answer, refusals like
+      // too_long included, with a 200. Anything else (a bad token, its kill
+      // switch, R2 or Redis down) is an error, even when the body is shaped
+      // like a SeparateResponse, and the body only lends it a code.
       const reply = parseSeparateResponse(await res.json().catch(() => null));
-      if (reply && (res.ok || !reply.ok)) return reply;
-      throw new SeparatorError(`separator answered ${res.status} without a usable reply`, res.status);
+      if (res.status === 200 && reply) return reply;
+      const code = reply && !reply.ok ? reply.code : "internal";
+      throw new SeparatorError(`separator answered ${res.status}${reply ? "" : " without a usable reply"}`, res.status, code);
     },
   };
 }

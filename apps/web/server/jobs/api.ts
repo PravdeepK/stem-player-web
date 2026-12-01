@@ -389,13 +389,17 @@ export function createJobsApi({
         return jobReply(queued);
       }
       // Any other error means the worker may not have been able to write the
-      // record. If it did get the job, its own writes replace this one.
-      log.error("[jobs] separator:", reason(err));
-      await writeJob(db, { ...queued, state: "failed", code: "internal", updatedAt: now() }, signal).catch((e) =>
+      // record. If it did get the job, its own writes replace this one. A 401
+      // or 400 means the API and worker disagree (the token, or the request's
+      // shape), which no retry fixes, so it's internal whatever the body says.
+      const status = err instanceof SeparatorError ? err.status : null;
+      const code = err instanceof SeparatorError && status !== 401 && status !== 400 ? err.code : "internal";
+      log.error(`[jobs] separator${status ? ` answered ${status}` : ""}:`, reason(err));
+      await writeJob(db, { ...queued, state: "failed", code, updatedAt: now() }, signal).catch((e) =>
         log.error("[jobs] couldn't mark the job failed:", reason(e)),
       );
       // The worker answers 503 when its own kill switch is on.
-      return err instanceof SeparatorError && err.status === 503 ? error(503, "paused") : error(502, "separator_error");
+      return status === 503 ? error(503, "paused") : error(502, "separator_error");
     }
     if (reply.ok && !reply.cached) {
       // The worker owns the record from here, so nothing more is written.

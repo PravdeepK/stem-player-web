@@ -36,16 +36,27 @@ describe("modalSeparator", () => {
     expect(JSON.parse(init.body as string)).toEqual(REQUEST);
   });
 
-  test("passes on a refusal sent with an error status", async () => {
-    const fetch = vi.fn(async () => Response.json({ ok: false, code: "decode", message: "not audio" }, { status: 422 }));
-    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST)).resolves.toMatchObject({ ok: false, code: "decode" });
+  test("passes on a refusal sent with a 200", async () => {
+    const fetch = vi.fn(async () => Response.json({ ok: false, code: "too_long", message: "over 10 minutes" }));
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST)).resolves.toMatchObject({ ok: false, code: "too_long" });
   });
 
-  test("keeps the status of a bare error, such as the worker's kill switch", async () => {
-    const paused = vi.fn(async () => Response.json({ detail: "paused" }, { status: 503 }));
-    const err = await modalSeparator({ url: "https://worker.test", token: "t", fetch: paused }).start(REQUEST).catch((e) => e);
+  // The worker's error replies carry a SeparateResponse-shaped body with these statuses.
+  test.each([
+    [401, "internal", "unauthorized"],
+    [400, "internal", "bad request"],
+    [503, "internal", "separation is paused"],
+    [500, "write", "R2 is down"],
+  ] as const)("throws on a %i, keeping its status and the body's code", async (status, code, message) => {
+    const fetch = vi.fn(async () => Response.json({ ok: false, code, message }, { status }));
+    const err = await modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST).catch((e) => e);
     expect(err).toBeInstanceOf(SeparatorError);
-    expect(err.status).toBe(503);
+    expect(err).toMatchObject({ status, code });
+  });
+
+  test("a non-200 with an unknown code fails as internal", async () => {
+    const fetch = vi.fn(async () => Response.json({ ok: false, code: "nope", message: "" }, { status: 500 }));
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST)).rejects.toMatchObject({ status: 500, code: "internal" });
   });
 
   test("tells a timeout apart from a failure", async () => {

@@ -13,7 +13,7 @@ import {
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { CreateJobResponse, JobResponse } from "../../lib/stemApi/jobs";
 import { utcDay, type Redis } from "../limits";
-import { mockSeparator, SeparatorError, SeparatorTimeout, type Separator } from "../modal";
+import { mockSeparator, modalSeparator, SeparatorTimeout, type Separator } from "../modal";
 import { mockStorage, type ObjectInfo, type Storage } from "../r2";
 import { createJobsApi, jobsPath, pendingUploadKey, type JobsOptions, type JobsRequest } from "./api";
 import { memoryRedis } from "./memoryRedis";
@@ -310,15 +310,23 @@ describe("POST /api/jobs/:id/start", () => {
     expect(JSON.parse((await redisGet(jobKey(jobId)))!)).toMatchObject({ state: "failed", code: "internal" });
   });
 
-  test("marks the job failed and says paused when the worker's kill switch is on", async () => {
+  // The worker's error replies: a SeparateResponse-shaped body with an error status.
+  test.each([
+    [503, "internal", 503, "paused", "internal"],
+    [401, "internal", 502, "separator_error", "internal"],
+    [400, "decode", 502, "separator_error", "internal"],
+    [500, "write", 502, "separator_error", "write"],
+  ] as const)("a %i from the worker fails the job", async (status, bodyCode, httpStatus, error, recorded) => {
     const storage = fakeStorage();
-    const handle = api({ storage, separator: workerStub(new SeparatorError("paused", 503)) });
+    const workerFetch = vi.fn(async () => Response.json({ ok: false, code: bodyCode, message: "refused" }, { status }));
+    const separator = modalSeparator({ url: "https://worker.test", token: "t", fetch: workerFetch });
+    const handle = api({ storage, separator });
     const { jobId } = await createJob(handle);
     storage.objects[`uploads/${jobId}`] = SONG.size;
     const res = await handle(call("POST", [jobId, "start"]));
-    expect(res.status).toBe(503);
-    expect(JSON.parse(res.body).error).toBe("paused");
-    expect(JSON.parse((await redisGet(jobKey(jobId)))!)).toMatchObject({ state: "failed", code: "internal" });
+    expect(res.status).toBe(httpStatus);
+    expect(JSON.parse(res.body).error).toBe(error);
+    expect(JSON.parse((await redisGet(jobKey(jobId)))!)).toMatchObject({ state: "failed", code: recorded });
   });
 
   test("a worker slow to answer leaves the job running for the page to poll", async () => {
