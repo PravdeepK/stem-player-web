@@ -53,6 +53,8 @@ export interface DeviceActions {
   onTap(part: ButtonName, side: PillSide): void;
   onHoldStart(part: ButtonName, side: PillSide): void;
   onHoldEnd(part: ButtonName, side: PillSide): void;
+  // A groove click was released and waits to become a mute.
+  onGrooveClick(stem: StemName): void;
   onGrooveMute(stem: StemName): void;
   onGrooveSolo(stem: StemName): void;
   onGrooveHoldStart(stem: StemName): void;
@@ -420,6 +422,7 @@ export async function createDeviceScene(
     onSolo: (stem) => actions.onGrooveSolo(stem),
     onHoldStart: (stem) => actions.onGrooveHoldStart(stem),
     onHoldEnd: (stem) => actions.onGrooveHoldEnd(stem),
+    onPendingClick: (stem) => actions.onGrooveClick(stem),
   });
   let lastBackgroundTap = -Infinity;
 
