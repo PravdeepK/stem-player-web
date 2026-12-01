@@ -59,8 +59,11 @@ type TokenResult = { ok: true; token: string } | { ok: false; message: string };
 function useTurnstile(container: RefObject<HTMLDivElement | null>) {
   const widget = useRef<{ api: Turnstile; id: string } | null>(null);
   const pending = useRef<((result: TokenResult) => void) | null>(null);
+  // True while Cloudflare shows a challenge to click.
+  const [challenge, setChallenge] = useState(false);
 
   const settle = useCallback((result: TokenResult) => {
+    setChallenge(false);
     const resolve = pending.current;
     pending.current = null;
     resolve?.(result);
@@ -75,7 +78,7 @@ function useTurnstile(container: RefObject<HTMLDivElement | null>) {
     [settle],
   );
 
-  return useCallback(async (): Promise<TokenResult> => {
+  const getToken = useCallback(async (): Promise<TokenResult> => {
     if (!SITE_KEY) return { ok: false, message: NOT_CONFIGURED };
     if (!widget.current) {
       let api: Turnstile;
@@ -96,6 +99,8 @@ function useTurnstile(container: RefObject<HTMLDivElement | null>) {
         callback: (token) => settle({ ok: true, token }),
         "error-callback": () => settle({ ok: false, message: BOT_CHECK_FAILED }),
         "timeout-callback": () => settle({ ok: false, message: BOT_CHECK_FAILED }),
+        "before-interactive-callback": () => setChallenge(true),
+        "after-interactive-callback": () => setChallenge(false),
       });
       if (!id) return { ok: false, message: BOT_CHECK_UNAVAILABLE };
       widget.current = { api, id };
@@ -109,6 +114,8 @@ function useTurnstile(container: RefObject<HTMLDivElement | null>) {
       api.execute(id);
     });
   }, [container, settle]);
+
+  return { getToken, challenge };
 }
 
 // --- the separation ----------------------------------------------------------
@@ -124,6 +131,8 @@ export interface Separation {
   // The line over the device while a job runs, or "".
   activity: string;
   widgetRef: RefObject<HTMLDivElement | null>;
+  // Cloudflare is showing a challenge in the widget.
+  challenge: boolean;
   choose: () => Promise<void>;
   start: () => Promise<void>;
 }
@@ -144,7 +153,7 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, onFail
   // busy only changes on the next render, and a quick double tap lands before it.
   const running = useRef(false);
   const widgetRef = useRef<HTMLDivElement>(null);
-  const getToken = useTurnstile(widgetRef);
+  const { getToken, challenge } = useTurnstile(widgetRef);
 
   useEffect(() => {
     if (!busy) return undefined;
@@ -207,7 +216,7 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, onFail
   let activity = "";
   if (busy) activity = `${stage === "separating" && file ? `Separating “${file.name}”…` : STAGE_LABELS[stage ?? "ready"]} ${pct}%`;
 
-  return { file, busy, stage, progress, error, elapsedSec, activity, widgetRef, choose, start };
+  return { file, busy, stage, progress, error, elapsedSec, activity, widgetRef, challenge, choose, start };
 }
 
 // --- the panel ---------------------------------------------------------------
@@ -219,7 +228,7 @@ export interface SeparatePanelProps {
 }
 
 export default function SeparatePanel({ separation, disabled }: SeparatePanelProps) {
-  const { file, busy, stage, progress, error, elapsedSec, widgetRef, choose, start } = separation;
+  const { file, busy, stage, progress, error, elapsedSec, widgetRef, challenge, choose, start } = separation;
   const pct = Math.round(progress * 100);
 
   return (
@@ -253,7 +262,7 @@ export default function SeparatePanel({ separation, disabled }: SeparatePanelPro
         </button>
       )}
 
-      <div ref={widgetRef} className="separate-turnstile" />
+      <div ref={widgetRef} className={challenge ? "separate-turnstile challenge" : "separate-turnstile"} />
       {error && <p className="err">{error}</p>}
     </section>
   );

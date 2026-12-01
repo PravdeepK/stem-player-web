@@ -235,8 +235,9 @@ button.primary:hover:not(:disabled) {
   background: var(--accent);
   transition: width 200ms ease;
 }
-/* Empty unless Cloudflare asks for an interaction. */
-.separate-turnstile:not(:empty) {
+/* Turnstile leaves its hidden markup in the container after the first check,
+   so the gap goes on only while a challenge is showing. */
+.separate-turnstile.challenge {
   margin-top: 10px;
 }
 .footnote {

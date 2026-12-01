@@ -13,6 +13,10 @@ export interface TurnstileOptions {
   callback: (token: string) => void;
   "error-callback": () => void;
   "timeout-callback": () => void;
+  // Around a challenge the visitor has to click, the only time an
+  // interaction-only widget is visible.
+  "before-interactive-callback"?: () => void;
+  "after-interactive-callback"?: () => void;
 }
 
 export interface Turnstile {
