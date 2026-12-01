@@ -31,6 +31,10 @@ export interface GrooveGestureOptions {
   onSolo(stem: StemName): void;
   onHoldStart(stem: StemName): void;
   onHoldEnd(stem: StemName): void;
+  // A click has just been released and is waiting to become a mute. It fires
+  // inside the release itself, while the mute comes from a timer, so feedback
+  // that has to run inside a user gesture (the iOS haptic) belongs here.
+  onPendingClick?(stem: StemName): void;
   doubleClickMs?: number;
   holdMs?: number;
   timers?: GrooveTimers;
@@ -70,6 +74,7 @@ export function createGrooveGestures({
   onSolo,
   onHoldStart,
   onHoldEnd,
+  onPendingClick,
   doubleClickMs = DEFAULT_DOUBLE_CLICK_MS,
   holdMs = HOLD_MS,
   timers = realTimers,
@@ -159,6 +164,7 @@ export function createGrooveGestures({
           onMute(current.stem);
         }, doubleClickMs),
       };
+      onPendingClick?.(current.stem);
     },
 
     cancel,
