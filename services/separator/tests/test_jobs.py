@@ -65,3 +65,13 @@ def test_request_goes_to_the_rest_url_with_the_token():
 
     JobStore("https://redis.test/", "secret", send=send).read(JOB_ID)
     assert seen == {"url": "https://redis.test", "token": "secret", "command": ["GET", f"job:{JOB_ID}"]}
+
+
+@pytest.mark.parametrize(
+    ("reply", "paused"),
+    [({"result": 0}, False), ({"result": 1}, True), ({}, True), ({"result": None}, True),
+     ({"result": "0"}, True), ({"result": "1"}, True), ({"result": False}, True), ({"result": 2}, True)],
+)
+def test_kill_switch_fails_closed_on_odd_replies(reply, paused):
+    store = JobStore("https://redis.test", "t", send=lambda *_: reply)
+    assert store.paused() is paused

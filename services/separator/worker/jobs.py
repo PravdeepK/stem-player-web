@@ -40,7 +40,10 @@ class JobStore:
         return reply.get("result")
 
     def paused(self):
-        return self.command("EXISTS", SEPARATION_PAUSED_KEY) == 1
+        # Only a plain 0 means running. Anything else, a missing result or a
+        # string, counts as paused, the same as the API's check.
+        result = self.command("EXISTS", SEPARATION_PAUSED_KEY)
+        return not (type(result) is int and result == 0)
 
     def read(self, job_id):
         raw = self.command("GET", job_key(job_id))
