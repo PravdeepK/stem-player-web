@@ -19,6 +19,7 @@ import io
 import json
 import os
 import time
+import urllib.error
 import urllib.request
 import uuid
 
@@ -27,6 +28,8 @@ from worker.jobs import JobStore
 from worker.r2 import hash_chunks, make_client
 
 SCALEDOWN_SECONDS = 60
+# Every run is a real GPU job on your bill.
+MAX_RUNS = 5
 
 
 def call_endpoint(url, token, job_id):
@@ -40,8 +43,13 @@ def call_endpoint(url, token, job_id):
             "Modal-Secret": os.environ["SEPARATOR_PROXY_SECRET"],
         },
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 503:
+            raise SystemExit("the endpoint says separation is paused: delete separation:paused for the run") from exc
+        raise SystemExit(f"the endpoint answered {exc.code}: {exc.read().decode(errors='replace')}") from exc
 
 
 def run_once(args, s3, jobs):
@@ -63,6 +71,9 @@ def run_once(args, s3, jobs):
     while True:
         status = jobs.read(job_id)
         elapsed = time.monotonic() - started
+        if status is None:
+            return {"job": job_id, "endpoint_s": answered, "stages": stages, "total_s": elapsed,
+                    "state": "record gone", "hash": response["hash"]}
         if status["state"] != "running":
             break
         stages.setdefault(status["stage"], elapsed)
@@ -86,6 +97,10 @@ def main():
     parser.add_argument("--gap", type=int, default=90, help="seconds between runs")
     parser.add_argument("--t4-per-hour", type=float, help="Modal's current T4 price in dollars")
     args = parser.parse_args()
+    if not 1 <= args.runs <= MAX_RUNS:
+        parser.error(f"--runs must be between 1 and {MAX_RUNS}")
+    if args.gap < 0:
+        parser.error("--gap can't be negative")
 
     s3 = make_client(os.environ["R2_ACCOUNT_ID"], os.environ["R2_ACCESS_KEY_ID"], os.environ["R2_SECRET_ACCESS_KEY"])
     jobs = JobStore(os.environ["UPSTASH_REDIS_REST_URL"], os.environ["UPSTASH_REDIS_REST_TOKEN"])
@@ -110,7 +125,7 @@ def main():
         # Modal bills a container from boot until it scales down, so each
         # isolated job also pays the idle window.
         for result in results:
-            if "total_s" in result:
+            if result.get("state") == "done":
                 gpu_s = result["total_s"] - result["stages"].get("starting", result["total_s"]) + SCALEDOWN_SECONDS
                 print(f"{result['job']}: about {gpu_s:.0f} GPU seconds after boot, "
                       f"${gpu_s * args.t4_per_hour / 3600:.4f} before boot time and CPU/memory")

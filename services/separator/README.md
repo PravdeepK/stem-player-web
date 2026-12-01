@@ -89,6 +89,16 @@ Modal bills a GPU container from boot until it scales down, so a job on its own 
   --song ~/Music/some-4-minute-song.mp3 --runs 3
 ```
 
+Production starts with the kill switch on, and the worker refuses to start the GPU while it is, so delete `separation:paused` for the run and set it again afterwards:
+
+```sh
+curl -s -X POST "$UPSTASH_REDIS_REST_URL" -H "Authorization: Bearer $UPSTASH_REDIS_REST_TOKEN" -d '["DEL","separation:paused"]'
+# ... run measure_cost.py ...
+curl -s -X POST "$UPSTASH_REDIS_REST_URL" -H "Authorization: Bearer $UPSTASH_REDIS_REST_TOKEN" -d '["SET","separation:paused","1"]'
+```
+
+`--runs` is capped at 5, since every run is a real GPU job.
+
 It uploads the song, creates a job record the way the API does, deletes any stems for that song first so every run reaches the GPU, and waits 90 s between runs so each one starts cold. It prints the timings of each stage, then makes one cached run, which should answer without starting the GPU. Afterwards, Modal's usage page for the app over those few minutes, divided by the number of runs, is the real cost per job. Run it again with a 10-minute song for the worst case. Pass `--t4-per-hour` with the price from Modal's pricing page to also get an estimate from the timings.
 
 ## Pins
