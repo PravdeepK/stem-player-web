@@ -1,21 +1,61 @@
-// Most devices have no haptics the page can reach: Safari has no
-// navigator.vibrate, and desktop Chrome's does nothing. So every call can be a
-// no-op, and callers never branch on whether a tap actually happened. Android
-// buzzes the motor instead.
+// Android buzzes the motor through navigator.vibrate. Safari has no vibrate,
+// but since iOS 18 a switch control (<input type="checkbox" switch>) plays the
+// system haptic tick when it toggles, and clicking its label from script
+// counts. iOS only plays it inside a user gesture (pointerup, click, keydown),
+// so a tap from a timer or an animation frame stays silent there. Desktops
+// have neither, and every call quietly does nothing, so callers never branch
+// on whether a tap actually happened.
 
 type HapticPattern = "generic" | "level";
 
 // Short enough that a press feels like a tick, not a buzz. The detent runs
-// longer so reaching the end of a range feels different from a press.
+// longer so reaching the end of a range feels different from a press. iOS has
+// one tick for both.
 const VIBRATE_MS: Record<HapticPattern, number> = {
   generic: 10,
   level: 25,
 };
 
+let hapticSwitch: { label: HTMLLabelElement; input: HTMLInputElement } | null = null;
+
+function getHapticSwitch() {
+  if (hapticSwitch) return hapticSwitch;
+  const label = document.createElement("label");
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.setAttribute("switch", "");
+  input.tabIndex = -1;
+  label.setAttribute("aria-hidden", "true");
+  // Rendered but off-screen, in case iOS skips the tick for a control that
+  // isn't laid out. Fixed, so toggling it can never scroll the page.
+  label.style.cssText =
+    "position:fixed;top:0;left:-100px;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none";
+  label.append(input);
+  document.body.append(label);
+  hapticSwitch = { label, input };
+  return hapticSwitch;
+}
+
+function tickSwitch() {
+  const { label, input } = getHapticSwitch();
+  const focused = document.activeElement;
+  label.click();
+  // Some browsers focus a control whose label was clicked. Hand focus back so
+  // a keyboard user's place, and the hidden device buttons, stay put.
+  if (document.activeElement === input) {
+    input.blur();
+    if (focused instanceof HTMLElement) focused.focus({ preventScroll: true });
+  }
+}
+
 function fire(pattern: HapticPattern) {
-  if (typeof navigator === "undefined" || typeof navigator.vibrate !== "function") return;
-  // Returns false when the page hasn't had a user gesture yet, which is fine to drop.
-  navigator.vibrate(VIBRATE_MS[pattern]);
+  if (typeof navigator === "undefined" || typeof document === "undefined") return;
+  if (typeof navigator.vibrate === "function") {
+    // Returns false when the page hasn't had a user gesture yet, which is fine to drop.
+    navigator.vibrate(VIBRATE_MS[pattern]);
+    return;
+  }
+  tickSwitch();
 }
 
 /** A button-press tap: mute, solo. */
