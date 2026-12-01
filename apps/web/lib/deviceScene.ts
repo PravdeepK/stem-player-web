@@ -111,7 +111,7 @@ interface Gesture {
   id: number;
   x: number;
   y: number;
-  // Fixed when the press starts, so a tap on a button, a groove or the
+  // Fixed when the press starts, so taps on a button, a groove and the
   // background all judge movement the same way for that pointer.
   slop: number;
   lastX: number;
