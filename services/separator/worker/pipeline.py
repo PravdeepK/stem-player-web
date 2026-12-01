@@ -112,6 +112,16 @@ def mark_failed(jobs, job_id, code):
         traceback.print_exc()
 
 
+def guarded(work):
+    """Runs work() and turns anything it raises, a missing env key included,
+    into a JSON 500, so the API always gets a SeparateResponse to read."""
+    try:
+        return work()
+    except Exception:
+        traceback.print_exc()
+        return 500, error_response("internal", "the worker failed before it could answer")
+
+
 def handle_separate(body, token, *, secret, bucket, jobs, spawn, workdir, run=subprocess.run):
     """The endpoint: (HTTP status, SeparateResponse)."""
     refusal = authorize(token, secret)

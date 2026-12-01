@@ -72,6 +72,8 @@ def test_endpoint_checks_the_token_before_reading_the_body():
     endpoint = source[source.index("async def separate("):]
     assert endpoint.index("authorize(") < endpoint.index("request.json()")
     assert "request.headers.get(TOKEN_HEADER)" in endpoint
+    assert "asyncio.to_thread(guarded, work)" in endpoint
+    assert "except Exception:\n        body = None" in endpoint
     assert '"authorization"' not in endpoint.lower()
 
 

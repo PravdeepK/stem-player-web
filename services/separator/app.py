@@ -14,7 +14,7 @@ import time
 
 import modal
 
-from worker.pipeline import TOKEN_HEADER, authorize, handle_separate, run_separation
+from worker.pipeline import TOKEN_HEADER, authorize, guarded, handle_separate, run_separation
 
 APP_NAME = "stems-separator"
 SECRET_NAME = "stems-separator"
@@ -126,9 +126,11 @@ async def separate(request: fastapi.Request):
         status, payload = refusal
         return JSONResponse(payload, status_code=status)
 
+    # Any body that isn't JSON, or a client that went away mid-read, is
+    # answered as a bad request by parse_request.
     try:
         body = await request.json()
-    except ValueError:
+    except Exception:
         body = None
 
     def work():
@@ -144,5 +146,5 @@ async def separate(request: fastapi.Request):
             )
 
     # Hashing and the R2 calls block, so they run off the event loop.
-    status, payload = await asyncio.to_thread(work)
+    status, payload = await asyncio.to_thread(guarded, work)
     return JSONResponse(payload, status_code=status)

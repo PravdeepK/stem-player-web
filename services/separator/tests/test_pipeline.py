@@ -274,6 +274,16 @@ def test_a_failed_failure_write_still_answers(jobs, redis, tmp_path):
     assert spawned == []
 
 
+def test_a_crash_outside_the_handler_is_still_json():
+    def work():
+        return {}["R2_BUCKET"]
+
+    status, response = pipeline.guarded(work)
+    assert status == 500
+    assert response == {"ok": False, "code": "internal", "message": "the worker failed before it could answer"}
+    assert pipeline.guarded(lambda: (200, {"ok": True})) == (200, {"ok": True})
+
+
 def test_storage_outage_is_a_500(jobs, tmp_path):
     class Down(FakeBucket):
         def exists(self, key):
