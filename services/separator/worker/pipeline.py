@@ -44,11 +44,16 @@ PROGRESS_INTERVAL = 1.5
 ENCODE_RESERVE = 60
 
 
+# The shared secret has its own header because Modal's proxy auth reads
+# Authorization, and the two shouldn't compete for it.
+TOKEN_HEADER = "x-separator-token"
+
+
 def check_token(header, secret):
-    """True when the Authorization header carries the shared secret."""
-    if not secret or not header or not header.startswith("Bearer "):
+    """True when the X-Separator-Token header carries the shared secret."""
+    if not secret or not header:
         return False
-    return hmac.compare_digest(header[len("Bearer "):].encode(), secret.encode())
+    return hmac.compare_digest(header.encode(), secret.encode())
 
 
 def authorize(header, secret):
@@ -107,9 +112,9 @@ def mark_failed(jobs, job_id, code):
         traceback.print_exc()
 
 
-def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir, run=subprocess.run):
+def handle_separate(body, token, *, secret, bucket, jobs, spawn, workdir, run=subprocess.run):
     """The endpoint: (HTTP status, SeparateResponse)."""
-    refusal = authorize(authorization, secret)
+    refusal = authorize(token, secret)
     if refusal:
         return refusal
     job_id, problem = parse_request(body)

@@ -71,7 +71,7 @@ SEPARATOR_TOKEN="$(openssl rand -hex 32)"; echo "$SEPARATOR_TOKEN"
 .venv/bin/modal deploy app.py
 ```
 
-The endpoint also sits behind Modal's proxy auth, which refuses a request before any container starts unless it carries a proxy auth token. Create one in the Modal dashboard under Settings, Proxy Auth Tokens. It comes as a token ID and a secret, which the site's production env takes as `SEPARATOR_PROXY_KEY` and `SEPARATOR_PROXY_SECRET`. The site sends them as the `Modal-Key` and `Modal-Secret` headers, next to the Bearer token.
+The endpoint also sits behind Modal's proxy auth, which refuses a request before any container starts unless it carries a proxy auth token. Create one in the Modal dashboard under Settings, Proxy Auth Tokens. It comes as a token ID and a secret, which the site's production env takes as `SEPARATOR_PROXY_KEY` and `SEPARATOR_PROXY_SECRET`. The site sends them as the `Modal-Key` and `Modal-Secret` headers. The shared secret goes separately in `X-Separator-Token`, because Modal's proxy auth reads `Authorization` and the two shouldn't share it.
 
 The deploy prints the endpoint's URL, something like `https://<workspace>--stems-separator-separate.modal.run`, which is what the site's Modal client calls.
 

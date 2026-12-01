@@ -60,12 +60,11 @@ class FakeTools:
 @pytest.mark.parametrize(
     ("header", "ok"),
     [
-        (f"Bearer {SECRET}", True),
-        (f"Bearer {SECRET}x", False),
-        (f"Bearer {SECRET[:-1]}", False),
-        (SECRET, False),
-        (f"bearer {SECRET}", False),
-        ("Bearer ", False),
+        (SECRET, True),
+        (f"{SECRET}x", False),
+        (SECRET[:-1], False),
+        (f"Bearer {SECRET}", False),
+        (f" {SECRET}", False),
         ("", False),
         (None, False),
     ],
@@ -75,16 +74,16 @@ def test_token(header, ok):
 
 
 def test_authorize():
-    assert pipeline.authorize(f"Bearer {SECRET}", SECRET) is None
-    status, response = pipeline.authorize("Bearer nope", SECRET)
+    assert pipeline.authorize(SECRET, SECRET) is None
+    status, response = pipeline.authorize("nope", SECRET)
     assert status == 401 and response["ok"] is False and response["code"] == "internal"
-    status, response = pipeline.authorize(f"Bearer {SECRET}", "")
+    status, response = pipeline.authorize(SECRET, "")
     assert status == 500 and response["ok"] is False
 
 
 def test_no_secret_configured_lets_nobody_in():
-    assert pipeline.check_token("Bearer ", "") is False
-    assert pipeline.check_token("Bearer anything", None) is False
+    assert pipeline.check_token("", "") is False
+    assert pipeline.check_token("anything", None) is False
 
 
 def test_token_comparison_is_constant_time(monkeypatch):
@@ -96,7 +95,7 @@ def test_token_comparison_is_constant_time(monkeypatch):
         return real(a, b)
 
     monkeypatch.setattr(pipeline.hmac, "compare_digest", spy)
-    pipeline.check_token(f"Bearer {SECRET}", SECRET)
+    pipeline.check_token(SECRET, SECRET)
     assert seen == [(SECRET.encode(), SECRET.encode())]
 
 
@@ -127,7 +126,7 @@ def test_good_request():
 # --- the endpoint -----------------------------------------------------------
 
 
-def call(bucket, jobs, tmp_path, *, body=REQUEST, auth=f"Bearer {SECRET}", tools=None):
+def call(bucket, jobs, tmp_path, *, body=REQUEST, auth=SECRET, tools=None):
     spawned = []
     status, response = pipeline.handle_separate(
         body, auth, secret=SECRET, bucket=bucket, jobs=jobs,
@@ -138,7 +137,7 @@ def call(bucket, jobs, tmp_path, *, body=REQUEST, auth=f"Bearer {SECRET}", tools
 
 def test_wrong_token_touches_nothing(jobs, redis, tmp_path):
     bucket = FakeBucket({upload_key(JOB_ID): SONG})
-    status, response, spawned = call(bucket, jobs, tmp_path, auth="Bearer nope")
+    status, response, spawned = call(bucket, jobs, tmp_path, auth="nope")
     assert status == 401
     assert response["ok"] is False
     assert spawned == [] and bucket.heads == [] and redis.calls == []

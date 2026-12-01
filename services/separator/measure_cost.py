@@ -37,7 +37,7 @@ def call_endpoint(url, token, job_id):
     request = urllib.request.Request(
         url, data=body, method="POST",
         headers={
-            "Authorization": f"Bearer {token}",
+            "X-Separator-Token": token,
             "Content-Type": "application/json",
             "Modal-Key": os.environ["SEPARATOR_PROXY_KEY"],
             "Modal-Secret": os.environ["SEPARATOR_PROXY_SECRET"],
