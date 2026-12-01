@@ -249,6 +249,21 @@ describe("POST /api/jobs/:id/start", () => {
     expect(separator.calls).toHaveLength(1);
   });
 
+  test("puts the claim back even when the HEAD used up the whole deadline", async () => {
+    const storage = fakeStorage();
+    const hanging: Storage = {
+      ...storage,
+      head: (_key, signal) => new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason))),
+    };
+    const { jobId } = await createJob(api({ storage }));
+    // Like Upstash's fetch, a command on a spent signal fails.
+    const command = redis.command.bind(redis);
+    redis.command = async (cmd, signal) => (signal?.aborted ? Promise.reject(signal.reason) : command(cmd, signal));
+    expect((await api({ storage: hanging, deadlineMs: 20 })(call("POST", [jobId, "start"]))).status).toBe(503);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    expect((await api({ storage })(call("POST", [jobId, "start"]))).status).toBe(200);
+  });
+
   test("waits for the upload and can be tried again", async () => {
     const storage = fakeStorage();
     const handle = api({ storage });

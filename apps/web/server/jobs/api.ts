@@ -37,6 +37,8 @@ const MAX_BODY_BYTES = 1024;
 // Vercel stops the function at 10 s. Every outside call shares this deadline,
 // which leaves time to send an error before that.
 const DEADLINE_MS = 8000;
+// Fits after the 8 s deadline and still inside Vercel's 10 s.
+const PUT_BACK_MS = 1500;
 // The worker gets most of the deadline, leaving time to answer the page.
 const SEPARATOR_TIMEOUT_MS = 7000;
 // When a job counts as dead because nothing has updated its record. A GPU
@@ -345,10 +347,11 @@ export function createJobsApi({
     if (!pending) return error(409, "already_started");
 
     // Until the worker is called, anything that goes wrong puts the claim back
-    // so the page can try again.
+    // so the page can try again. It gets its own short deadline, since the
+    // usual reason to be here is the request's deadline having run out.
     const putBack = () =>
       db
-        .command(["SET", pendingUploadKey(jobId), JSON.stringify(pending), "EX", PENDING_UPLOAD_TTL_SECONDS], signal)
+        .command(["SET", pendingUploadKey(jobId), JSON.stringify(pending), "EX", PENDING_UPLOAD_TTL_SECONDS], AbortSignal.timeout(PUT_BACK_MS))
         .catch((err) => log.error(`[jobs] couldn't put ${jobId}'s upload claim back:`, reason(err)));
 
     // The mock bucket holds nothing, so the declaration stands in for it.
