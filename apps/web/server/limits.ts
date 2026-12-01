@@ -1,4 +1,11 @@
-import { DAILY_COUNTER_TTL_SECONDS, feedbackPerIpKey, feedbackTodayKey } from "@stem-player-web/core";
+import {
+  DAILY_COUNTER_TTL_SECONDS,
+  SEPARATION_PAUSED_KEY,
+  feedbackPerIpKey,
+  feedbackTodayKey,
+  separationsPerIpKey,
+  separationsTodayKey,
+} from "@stem-player-web/core";
 
 // Daily caps, counted in Upstash Redis so every function instance shares them.
 // The desktop relay counted in memory, which reset on every cold start.
@@ -19,11 +26,22 @@ export const FEEDBACK_LIMIT: DailyLimit = {
   dayKey: feedbackTodayKey,
 };
 
+// Every separation can start a GPU job. 50 a day for a month is about 1,500
+// jobs, which has to fit inside Modal's monthly credit.
+export const SEPARATION_LIMIT: DailyLimit = {
+  perIp: 3,
+  overall: 50,
+  ipKey: separationsPerIpKey,
+  dayKey: separationsTodayKey,
+};
+
 export type LimitResult = { ok: true } | { ok: false; retryAfter: number };
 
 export type RedisCommand = (string | number)[];
 
 export interface Redis {
+  /** Runs one command and resolves to its result. */
+  command(command: RedisCommand, signal?: AbortSignal): Promise<unknown>;
   /** Runs the commands as one MULTI/EXEC transaction and resolves to their results. */
   transaction(commands: RedisCommand[], signal?: AbortSignal): Promise<unknown[]>;
 }
@@ -33,21 +51,34 @@ export class RedisError extends Error {}
 /** Upstash's REST API, which is a fetch away and needs no connection pool. */
 export function upstash({ url, token, fetch = globalThis.fetch }: { url: string; token: string; fetch?: typeof globalThis.fetch }): Redis {
   const base = url.replace(/\/+$/, "");
+
+  async function post(path: string, payload: unknown, signal?: AbortSignal) {
+    let res: Response;
+    try {
+      res = await fetch(`${base}${path}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal,
+      });
+    } catch (err) {
+      throw new RedisError(`Upstash unreachable: ${err instanceof Error ? err.message : err}`);
+    }
+    if (!res.ok) throw new RedisError(`Upstash answered ${res.status}`);
+    return res.json().catch(() => null);
+  }
+
   return {
+    // Upstash bills MULTI and EXEC as commands of their own, so a lone read
+    // that skips the transaction costs one command instead of three.
+    async command(command, signal) {
+      const body = await post("", command, signal);
+      if (body && typeof body.error === "string") throw new RedisError(`${command[0]} failed: ${body.error}`);
+      if (!body || typeof body !== "object" || !("result" in body)) throw new RedisError("Upstash sent an unexpected reply");
+      return body.result;
+    },
     async transaction(commands, signal) {
-      let res: Response;
-      try {
-        res = await fetch(`${base}/multi-exec`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-          body: JSON.stringify(commands),
-          signal,
-        });
-      } catch (err) {
-        throw new RedisError(`Upstash unreachable: ${err instanceof Error ? err.message : err}`);
-      }
-      if (!res.ok) throw new RedisError(`Upstash answered ${res.status}`);
-      const body = await res.json().catch(() => null);
+      const body = await post("/multi-exec", commands, signal);
       if (!Array.isArray(body) || body.length !== commands.length) throw new RedisError("Upstash sent an unexpected reply");
       return body.map((entry, i) => {
         if (entry && typeof entry.error === "string") throw new RedisError(`${commands[i][0]} failed: ${entry.error}`);
@@ -92,4 +123,49 @@ export async function takeDaily(redis: Redis, limit: DailyLimit, ip: string, { n
   if ((await count(redis, limit.ipKey(day, ip), signal)) > limit.perIp) return { ok: false, retryAfter: secondsUntilNextUtcDay(now) };
   if ((await count(redis, limit.dayKey(day), signal)) > limit.overall) return { ok: false, retryAfter: secondsUntilNextUtcDay(now) };
   return { ok: true };
+}
+
+/**
+ * Whether separation is switched off. Any value under SEPARATION_PAUSED_KEY
+ * pauses it, so `SET separation:paused 1` in the Upstash console stops new
+ * jobs on the next request, with no redeploy.
+ *
+ * When Redis can't answer, this says paused. The daily caps live in the same
+ * Redis, so a job started now couldn't be counted, and turning someone away
+ * costs nothing while an uncounted GPU job costs money. Running out of
+ * Upstash's free commands lands here too, which stops separation until the
+ * month rolls over rather than billing for more.
+ */
+export async function isSeparationPaused(redis: Redis, signal?: AbortSignal): Promise<boolean> {
+  let reply: unknown;
+  try {
+    reply = await redis.command(["EXISTS", SEPARATION_PAUSED_KEY], signal);
+  } catch (err) {
+    console.error("[limits] can't read the kill switch, so separation counts as paused:", err instanceof Error ? err.message : err);
+    return true;
+  }
+  return reply !== 0;
+}
+
+// Long enough that guessing it is hopeless. `openssl rand -hex 32` gives 64.
+export const MIN_SEPARATOR_TOKEN_LENGTH = 32;
+
+export type SeparatorTarget = { mock: true } | { mock: false; url: string; token: string };
+
+/**
+ * Where separation jobs go. Only a production deploy gets the real worker.
+ * Previews, `vercel dev` and plain `next dev` always get the mock, even if
+ * SEPARATOR_URL leaks into their env, because their code hasn't been merged
+ * yet and the worker spends real money.
+ *
+ * Null means production is missing its settings, or they're unsafe: no
+ * token, a short token, or a URL that isn't https. That's a refusal, not a
+ * reason to use the mock, which would hand real visitors fake stems.
+ */
+export function separatorFromEnv(env: Record<string, string | undefined>): SeparatorTarget | null {
+  if (env.VERCEL_ENV !== "production") return { mock: true };
+  const { SEPARATOR_URL: url, SEPARATOR_TOKEN: token } = env;
+  if (!url || !token || token.length < MIN_SEPARATOR_TOKEN_LENGTH) return null;
+  if (!URL.canParse(url) || new URL(url).protocol !== "https:") return null;
+  return { mock: false, url, token };
 }
