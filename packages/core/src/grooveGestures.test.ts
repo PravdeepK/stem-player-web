@@ -288,3 +288,14 @@ test("Option-click, drags and holds never wait", () => {
   timers.advance(2000);
   assert.deepEqual(events, ["solo bass", "hold bass", "release bass"]);
 });
+
+test("a click, then a second press that drags: one waiting click and one mute", () => {
+  const { g, timers, events } = setupWithPending();
+  click(g, timers, "vocals");
+  timers.advance(120);
+  g.down("vocals");
+  g.drag();
+  g.up();
+  timers.advance(2000);
+  assert.deepEqual(events, ["pending vocals", "mute vocals"]);
+});
