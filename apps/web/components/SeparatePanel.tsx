@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import { stemApi } from "../lib/stemApi";
 import { TURNSTILE_ACTION } from "../lib/stemApi/jobs";
 import { checkSong } from "../lib/stemApi/separate";
+import { loadTurnstile, type Turnstile } from "../lib/turnstile";
 
 // Pick a song, then make its stems on the server: the desktop's Song row and
 // Separate button, with its progress bar. The state lives in a hook on the
@@ -41,32 +42,9 @@ export function timing(elapsedSec: number, progress: number) {
 
 // --- Turnstile ---------------------------------------------------------------
 
-type Turnstile = NonNullable<Window["turnstile"]>;
 type TokenResult = { ok: true; token: string } | { ok: false; message: string };
 
-let turnstileScript: Promise<Turnstile> | null = null;
-
-// The same script and options as the feedback form. It loads when the first
-// separation starts, so a visit that never makes stems never talks to
-// Cloudflare. If the feedback form already loaded it, that copy is used.
-function loadTurnstile() {
-  if (window.turnstile) return Promise.resolve(window.turnstile);
-  turnstileScript ??= new Promise<Turnstile>((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-    script.async = true;
-    script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("the script loaded without window.turnstile")));
-    script.onerror = () => {
-      turnstileScript = null;
-      script.remove();
-      reject(new Error("the script didn't load"));
-    };
-    document.head.append(script);
-  });
-  return turnstileScript;
-}
-
-// The widget renders on the first separation and is reset after each token,
+// The feedback form's options. The widget renders on the first separation and is reset after each token,
 // since a token is good once. It only shows itself when Cloudflare wants an
 // interaction.
 function useTurnstile(container: RefObject<HTMLDivElement | null>) {

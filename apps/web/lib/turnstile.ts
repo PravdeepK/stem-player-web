@@ -1,0 +1,51 @@
+// Cloudflare's Turnstile script, shared by the feedback form and the
+// separation panel. It's loaded the first time either needs a token, so a
+// visit that does neither never talks to Cloudflare, and loaded once however
+// many widgets ask for it.
+
+export interface TurnstileOptions {
+  sitekey: string;
+  action: string;
+  theme: "dark";
+  execution: "execute";
+  appearance: "interaction-only";
+  retry: "never";
+  callback: (token: string) => void;
+  "error-callback": () => void;
+  "timeout-callback": () => void;
+}
+
+export interface Turnstile {
+  render(container: HTMLElement, options: TurnstileOptions): string | undefined;
+  execute(widgetId: string): void;
+  reset(widgetId: string): void;
+  remove(widgetId: string): void;
+}
+
+declare global {
+  interface Window {
+    turnstile?: Turnstile;
+  }
+}
+
+export const TURNSTILE_SCRIPT_URL = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+
+let loading: Promise<Turnstile> | null = null;
+
+export function loadTurnstile(): Promise<Turnstile> {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  loading ??= new Promise<Turnstile>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = TURNSTILE_SCRIPT_URL;
+    script.async = true;
+    script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("the script loaded without window.turnstile")));
+    // A failed load can be tried again on the next submit or separation.
+    script.onerror = () => {
+      loading = null;
+      script.remove();
+      reject(new Error("the script didn't load"));
+    };
+    document.head.append(script);
+  });
+  return loading;
+}
