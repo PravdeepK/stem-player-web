@@ -19,6 +19,7 @@ import { createJobsApi, jobsPath, pendingUploadKey, type JobsOptions, type JobsR
 import { memoryRedis } from "./memoryRedis";
 
 const HASH = "0123456789abcdef0123456789abcdef";
+const TEST_SECRET = "1x0000000000000000000000000000000AA";
 const WORKER_HASH = "fedcba9876543210fedcba9876543210";
 const SONG = { size: 5_000_000, contentType: "audio/mpeg", model: "htdemucs" };
 const quiet = { log() {}, warn() {}, error() {} };
@@ -66,7 +67,7 @@ beforeEach(() => {
 
 function api(options: JobsOptions = {}) {
   return createJobsApi({
-    env: { TURNSTILE_SECRET_KEY: "secret", VERCEL_ENV: "production" },
+    env: { TURNSTILE_SECRET_KEY: "secret", FEEDBACK_ALLOWED_ORIGINS: "https://stems.test", VERCEL_ENV: "production" },
     fetch,
     now: () => clock,
     log: quiet,
@@ -169,10 +170,32 @@ describe("POST /api/jobs", () => {
     expect((await api()(post(SONG))).status).toBe(403);
   });
 
-  test("off production, takes Cloudflare's test answers that name no form", async () => {
-    turnstile = { success: true };
-    const res = await api({ env: { TURNSTILE_SECRET_KEY: "secret" }, storage: mockStorage(), separator: mockSeparator })(post(SONG));
+  test("with Cloudflare's test secret off production, takes its answers that name no form", async () => {
+    turnstile = { success: true, hostname: "example.com" };
+    const res = await api({ env: { TURNSTILE_SECRET_KEY: TEST_SECRET }, storage: mockStorage(), separator: mockSeparator })(post(SONG));
     expect(res.status).toBe(201);
+  });
+
+  test("production refuses to run on Cloudflare's test secret", async () => {
+    const res = await api({ env: { TURNSTILE_SECRET_KEY: TEST_SECRET, FEEDBACK_ALLOWED_ORIGINS: "https://stems.test", VERCEL_ENV: "production" } })(post(SONG));
+    expect(res.status).toBe(500);
+  });
+
+  test("with a real secret, checks the action and hostname off production too", async () => {
+    const preview = { TURNSTILE_SECRET_KEY: "secret", FEEDBACK_ALLOWED_ORIGINS: "https://stems.test" };
+    turnstile = { success: true, action: "feedback", hostname: "stems.test" };
+    expect((await api({ env: preview, storage: mockStorage(), separator: mockSeparator })(post(SONG))).status).toBe(403);
+  });
+
+  test("takes the hostnames from the env, not the request's Host header", async () => {
+    turnstile = { success: true, action: "separate", hostname: "evil.test" };
+    const req = post(SONG);
+    req.headers.host = "evil.test";
+    expect((await api()(req)).status).toBe(403);
+    turnstile = { success: true, action: "separate", hostname: "stems.test" };
+    const noHost = post(SONG);
+    delete noHost.headers.host;
+    expect((await api()(noHost)).status).toBe(201);
   });
 
   test("creates a job and a PUT URL with the declared size and type signed in", async () => {
@@ -396,7 +419,7 @@ describe("stale jobs", () => {
 describe("GET /api/jobs/:id", () => {
   test("walks a mock job to the demo song's stems", async () => {
     turnstile = { success: true };
-    const handle = api({ env: { TURNSTILE_SECRET_KEY: "secret" }, storage: mockStorage("/demo"), separator: mockSeparator });
+    const handle = api({ env: { TURNSTILE_SECRET_KEY: TEST_SECRET }, storage: mockStorage("/demo"), separator: mockSeparator });
     const created = JSON.parse((await handle(post(SONG))).body) as Extract<CreateJobResponse, { cached: false }>;
     expect(created.uploadUrl).toBeNull();
     expect((await handle(call("POST", [created.jobId, "start"]))).status).toBe(200);

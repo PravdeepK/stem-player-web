@@ -25,7 +25,7 @@ import {
   type UploadContentType,
 } from "@stem-player-web/core";
 import { TURNSTILE_ACTION, TURNSTILE_HEADER, type CreateJobResponse, type JobResponse } from "../../lib/stemApi/jobs";
-import { clientIp, readBody } from "../feedback/relay";
+import { allowedOrigins, clientIp, readBody } from "../feedback/relay";
 import { MAX_TOKEN_LENGTH, verifyTurnstile } from "../feedback/turnstile";
 import { isSeparationPaused, SEPARATION_LIMIT, takeDaily, upstashFromEnv, type Redis } from "../limits";
 import { mockJobView, SeparatorError, separatorFromEnv, SeparatorTimeout, type Separator } from "../modal";
@@ -37,6 +37,8 @@ const MAX_BODY_BYTES = 1024;
 // Vercel stops the function at 10 s. Every outside call shares this deadline,
 // which leaves time to send an error before that.
 const DEADLINE_MS = 8000;
+// Cloudflare's always-pass, always-fail and already-spent test secrets.
+const TEST_TURNSTILE_SECRET = /^[123]x0+AA$/;
 // Fits after the 8 s deadline and still inside Vercel's 10 s.
 const PUT_BACK_MS = 1500;
 // The worker gets most of the deadline, leaving time to answer the page.
@@ -206,11 +208,24 @@ export function createJobsApi({
   const redis = givenRedis !== undefined ? givenRedis : (upstashFromEnv(env, fetch) ?? (env.VERCEL === "1" ? null : memoryRedis(now)));
   const separator = givenSeparator !== undefined ? givenSeparator : separatorFromEnv(env, fetch);
 
+  // Turnstile's answer has to name the separate action and one of the site's
+  // own hostnames, from the same per-environment origin list the feedback
+  // relay uses. Cloudflare's test secrets answer with no action and
+  // example.com whatever the widget did, so with one of those nothing can be
+  // checked, and production refuses to run on one.
+  const testTurnstile = TEST_TURNSTILE_SECRET.test(env.TURNSTILE_SECRET_KEY ?? "");
+  const siteHostnames = new Set(
+    [...allowedOrigins(env.FEEDBACK_ALLOWED_ORIGINS)].filter((origin) => URL.canParse(origin)).map((origin) => new URL(origin).hostname),
+  );
+  const turnstileExpect = testTurnstile ? undefined : { action: TURNSTILE_ACTION, hostnames: siteHostnames };
+
   // Production never falls back to the mocks: a half-set-up deploy would hand
   // people the demo song's stems in place of their own.
   const missing = [
     !redis && "UPSTASH_REDIS_REST_URL or UPSTASH_REDIS_REST_TOKEN",
     !env.TURNSTILE_SECRET_KEY && "TURNSTILE_SECRET_KEY",
+    production && testTurnstile && "a real TURNSTILE_SECRET_KEY, not Cloudflare's test one",
+    !testTurnstile && !siteHostnames.size && "FEEDBACK_ALLOWED_ORIGINS, for the hostnames Turnstile must name",
     production && storage.mock && "R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY or R2_BUCKET",
     (!separator || (production && separator.mock)) && "a usable SEPARATOR_URL and SEPARATOR_TOKEN",
   ].filter(Boolean);
@@ -270,12 +285,8 @@ export function createJobsApi({
 
     const token = header(req.headers, TURNSTILE_HEADER) || "";
     if (!token || token.length > MAX_TOKEN_LENGTH) return error(403, "turnstile_failed");
-    // Cloudflare's test keys, used off production, can't say where the widget
-    // ran, so only production checks the action and hostname.
-    const host = header(req.headers, "host");
-    const expect = production && host ? { action: TURNSTILE_ACTION, hostnames: new Set([new URL(`https://${host}`).hostname]) } : undefined;
     try {
-      const verdict = await verifyTurnstile({ secret: env.TURNSTILE_SECRET_KEY!, token, ip: req.ip, expect, fetch, signal });
+      const verdict = await verifyTurnstile({ secret: env.TURNSTILE_SECRET_KEY!, token, ip: req.ip, expect: turnstileExpect, fetch, signal });
       if (!verdict.ok) {
         log.warn(`[jobs] turnstile refused: ${verdict.codes.join(", ") || "no reason"}`);
         return error(403, "turnstile_failed");
