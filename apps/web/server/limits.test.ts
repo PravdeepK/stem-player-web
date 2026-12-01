@@ -142,6 +142,28 @@ describe("kill switch", () => {
   });
 });
 
+describe("upstash errors", () => {
+  test("a used-up quota names itself in the log", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetch = async () => Response.json({ error: "ERR max requests limit exceeded" }, { status: 400 });
+    expect(await isSeparationPaused(upstash({ url: "https://redis.test", token: "t", fetch }))).toBe(true);
+    expect(String(error.mock.calls[0]?.[1])).toBe("Upstash answered 400: ERR max requests limit exceeded");
+    error.mockRestore();
+  });
+
+  test("a large non-JSON failure is cut short", async () => {
+    const fetch = async () => new Response(`<html>${"x".repeat(100_000)}</html>`, { status: 502 });
+    const failure = upstash({ url: "https://redis.test", token: "t", fetch }).command(["EXISTS", "k"]);
+    await expect(failure).rejects.toThrow(/^Upstash answered 502: <html>x+$/);
+    await expect(failure).rejects.toSatisfy((err: Error) => err.message.length < 300);
+  });
+
+  test("an empty failure still gives the status", async () => {
+    const fetch = async () => new Response(null, { status: 401 });
+    await expect(upstash({ url: "https://redis.test", token: "t", fetch }).transaction([["GET", "k"]])).rejects.toThrow(/^Upstash answered 401$/);
+  });
+});
+
 describe("separator target", () => {
   const token = "a".repeat(64);
   const real = { VERCEL_ENV: "production", SEPARATOR_URL: "https://worker.modal.run", SEPARATOR_TOKEN: token };

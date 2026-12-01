@@ -48,6 +48,39 @@ export interface Redis {
 
 export class RedisError extends Error {}
 
+// Enough for Upstash's one-line errors, such as "ERR max requests limit
+// exceeded" once the free commands run out. A proxy's HTML error page past
+// this point isn't worth reading into memory.
+const MAX_ERROR_BYTES = 1024;
+
+/** The `error` from an Upstash failure reply, or the start of whatever came back instead. */
+async function errorText(res: Response) {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < MAX_ERROR_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.length;
+    }
+  } catch {
+    // The status already says it failed; the body was only for the log line.
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  const text = Buffer.concat(chunks).subarray(0, MAX_ERROR_BYTES).toString("utf8").trim();
+  try {
+    const body = JSON.parse(text);
+    if (body && typeof body.error === "string") return body.error;
+  } catch {
+    // Not JSON, so the raw text is the best there is.
+  }
+  return text.replace(/\s+/g, " ").slice(0, 200);
+}
+
 /** Upstash's REST API, which is a fetch away and needs no connection pool. */
 export function upstash({ url, token, fetch = globalThis.fetch }: { url: string; token: string; fetch?: typeof globalThis.fetch }): Redis {
   const base = url.replace(/\/+$/, "");
@@ -64,7 +97,10 @@ export function upstash({ url, token, fetch = globalThis.fetch }: { url: string;
     } catch (err) {
       throw new RedisError(`Upstash unreachable: ${err instanceof Error ? err.message : err}`);
     }
-    if (!res.ok) throw new RedisError(`Upstash answered ${res.status}`);
+    if (!res.ok) {
+      const reason = await errorText(res);
+      throw new RedisError(`Upstash answered ${res.status}${reason ? `: ${reason}` : ""}`);
+    }
     return res.json().catch(() => null);
   }
 
