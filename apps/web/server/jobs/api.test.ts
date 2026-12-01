@@ -1,6 +1,7 @@
 import {
   JOB_ID_PATTERN,
   JOB_TTL_SECONDS,
+  UPLOAD_URL_TTL_SECONDS,
   SEPARATION_PAUSED_KEY,
   STEM_NAMES,
   jobKey,
@@ -28,12 +29,21 @@ const quiet = { log() {}, warn() {}, error() {} };
 // A bucket that holds whatever the test puts in it and signs nothing for real.
 // A bare number is an object of that size uploaded as audio/mpeg.
 type FakeObject = number | ObjectInfo;
-function fakeStorage(objects: Record<string, FakeObject> = {}): Storage & { objects: Record<string, FakeObject> } {
+// `lifetimes` records how long each URL was signed for.
+function fakeStorage(objects: Record<string, FakeObject> = {}): Storage & { objects: Record<string, FakeObject>; lifetimes: Record<string, number> } {
+  const lifetimes: Record<string, number> = {};
   return {
     mock: false,
     objects,
-    uploadUrl: (key, size, contentType) => `https://bucket.test/${key}?put&size=${size}&type=${encodeURIComponent(contentType)}`,
-    downloadUrl: (key) => `https://bucket.test/${key}?get`,
+    lifetimes,
+    uploadUrl: (key, size, contentType, expiresIn) => {
+      lifetimes[`PUT ${key}`] = expiresIn;
+      return `https://bucket.test/${key}?put&size=${size}&type=${encodeURIComponent(contentType)}`;
+    },
+    downloadUrl: (key, expiresIn) => {
+      lifetimes[`GET ${key}`] = expiresIn;
+      return `https://bucket.test/${key}?get`;
+    },
     head: async (key) => {
       const found = objects[key];
       return found === undefined ? null : typeof found === "number" ? { size: found, contentType: "audio/mpeg" } : found;
@@ -213,6 +223,38 @@ describe("POST /api/jobs", () => {
     expect((await api()(noHost)).status).toBe(201);
   });
 
+  test("signs the PUT for five minutes and stem GETs for ten at most", async () => {
+    const storage = fakeStorage(Object.fromEntries(STEM_NAMES.map((name) => [stemKey(HASH, name), 1000])));
+    const { jobId } = await createJob(api({ storage }));
+    expect(storage.lifetimes[`PUT uploads/${jobId}`]).toBe(UPLOAD_URL_TTL_SECONDS);
+    expect(UPLOAD_URL_TTL_SECONDS).toBe(300);
+    await api({ storage })(post({ ...SONG, hash: HASH }));
+    expect(storage.lifetimes[`GET ${stemKey(HASH, "vocals")}`]).toBeLessThanOrEqual(600);
+  });
+
+  test("refuses a body that isn't JSON, or is over 1 KB, before any outside call", async () => {
+    const notJson = { ...post(SONG), headers: { ...post(SONG).headers, "content-type": "text/plain" } };
+    expect((await api()(notJson)).status).toBe(415);
+    expect((await api()({ ...post(SONG), tooLarge: true })).status).toBe(413);
+    expect((await api()({ ...post(SONG), body: JSON.stringify({ ...SONG, padding: "x".repeat(1100) }) })).status).toBe(413);
+    expect((await api()({ ...post(SONG), body: "{nope" })).status).toBe(400);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test.each([[2.5], ["5000000"], [Number.MAX_SAFE_INTEGER + 2], [-1]])("refuses a size of %o", async (size) => {
+    const res = await api()(post({ ...SONG, size }));
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.body)).toMatchObject({ error: "invalid_field", field: "size" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test("answers 503 when the daily limits can't be counted", async () => {
+    const counting: Redis = { command: redis.command.bind(redis), transaction: () => Promise.reject(new Error("Upstash down")) };
+    const res = await api({ redis: counting })(post(SONG));
+    expect(res.status).toBe(503);
+    expect(JSON.parse(res.body).error).toBe("unavailable");
+  });
+
   test("creates a job and a PUT URL with the declared size and type signed in", async () => {
     const res = await createJob(api());
     expect(res.jobId).toMatch(JOB_ID_PATTERN);
@@ -300,6 +342,16 @@ describe("POST /api/jobs/:id/start", () => {
     expect((await api({ storage: hanging, deadlineMs: 20 })(call("POST", [jobId, "start"]))).status).toBe(503);
     storage.objects[`uploads/${jobId}`] = SONG.size;
     expect((await api({ storage })(call("POST", [jobId, "start"]))).status).toBe(200);
+  });
+
+  test("a put-back that fails is logged and the answer still goes out", async () => {
+    const error = vi.fn();
+    const handle = api({ log: { ...quiet, error } });
+    const { jobId } = await createJob(handle);
+    const command = redis.command.bind(redis);
+    redis.command = async (cmd, signal) => (cmd[0] === "SET" && cmd[1] === pendingUploadKey(jobId) ? Promise.reject(new Error("Upstash down")) : command(cmd, signal));
+    expect((await handle(call("POST", [jobId, "start"]))).status).toBe(409);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("upload claim back"), "Upstash down");
   });
 
   test("waits for the upload and can be tried again", async () => {
