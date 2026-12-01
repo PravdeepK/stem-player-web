@@ -56,6 +56,8 @@ export type FromWorker =
       inferenceMs: number;
       float32PeakBytes: number;
       workerPeakHeap: number | null;
+      mixRms: number;
+      residualRms: number;
     }
   | { type: "cacheCleared"; message: string }
   | { type: "error"; phase: string; message: string };

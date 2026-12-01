@@ -192,7 +192,6 @@ async function createSession(
   } catch (error) {
     if (choice === "webgpu") throw error;
     const note = `WebGPU session failed, fell back to WASM. ORT said: ${describe(error)}`;
-    messages.push(note);
     return { session: await create("wasm"), ep: "wasm", note };
   }
 }
@@ -208,12 +207,11 @@ async function adapterInfo(ort: Ort): Promise<string> {
   }
 }
 
-// Session reuse across runs only when the options match; otherwise start fresh.
-let current: { key: string; ort: Ort; session: OrtNs.InferenceSession; info: ModelInfo } | null = null;
+// Every run starts from a fresh session, so each one measures model load
+// (from the cache after the first) and session creation.
+let current: { ort: Ort; session: OrtNs.InferenceSession; info: ModelInfo } | null = null;
 
 async function prepare(options: RunOptions): Promise<{ ort: Ort; session: OrtNs.InferenceSession; info: ModelInfo }> {
-  const key = JSON.stringify(options);
-  if (current && current.key === key) return current;
   if (current) {
     await current.session.release().catch(() => undefined);
     current = null;
@@ -241,7 +239,7 @@ async function prepare(options: RunOptions): Promise<{ ort: Ort; session: OrtNs.
     adapterInfo: ep === "webgpu" ? await adapterInfo(ort) : "n/a (wasm)",
     ortMessages: messages,
   };
-  current = { key, ort, session, info };
+  current = { ort, session, info };
   return current;
 }
 
@@ -335,6 +333,18 @@ async function separate(left: Float32Array, right: Float32Array, options: RunOpt
   }
   const separationMs = performance.now() - t0;
 
+  // Sanity check: the four stems should add back up to the mix.
+  let mixSq = 0;
+  let residualSq = 0;
+  for (let i = 0; i < n; i++) {
+    const sl = outs[0].left[i] + outs[1].left[i] + outs[2].left[i] + outs[3].left[i];
+    const sr = outs[0].right[i] + outs[1].right[i] + outs[2].right[i] + outs[3].right[i];
+    mixSq += left[i] * left[i] + right[i] * right[i];
+    residualSq += (left[i] - sl) ** 2 + (right[i] - sr) ** 2;
+  }
+  const mixRms = Math.sqrt(mixSq / Math.max(1, 2 * n));
+  const residualRms = Math.sqrt(residualSq / Math.max(1, 2 * n));
+
   setPhase("encoding WAVs");
   const stems: StemOut[] = outs.map((out, t) => ({
     name: STEM_NAMES[t],
@@ -348,6 +358,8 @@ async function separate(left: Float32Array, right: Float32Array, options: RunOpt
     inferenceMs,
     float32PeakBytes: (persistentFloats + peakSegmentFloats) * 4,
     workerPeakHeap: peakHeap,
+    mixRms,
+    residualRms,
   });
   setPhase("idle");
 }

@@ -24,6 +24,8 @@ interface Done {
   inferenceMs: number;
   float32PeakBytes: number;
   workerPeakHeap: number | null;
+  mixRms: number;
+  residualRms: number;
 }
 
 interface Segment {
@@ -202,6 +204,8 @@ export default function Spike() {
             inferenceMs: m.inferenceMs,
             float32PeakBytes: m.float32PeakBytes,
             workerPeakHeap: m.workerPeakHeap,
+            mixRms: m.mixRms,
+            residualRms: m.residualRms,
           });
           setRunning(false);
           saveRunMarker(null);
@@ -343,6 +347,7 @@ export default function Spike() {
     `Float32 buffers held at peak (worker estimate): ${mb(done?.float32PeakBytes)}; model bytes ${mb(model?.sizeBytes)} on top while the session is built`,
     `Main-thread jank during the run: max frame gap ${jank ? `${jank.maxGap.toFixed(0)} ms` : "n/a"}, frames over 50 ms: ${jank?.longFrames ?? "n/a"}`,
     `Stem RMS: ${done ? done.stems.map((s) => `${s.name}=${s.rms.toFixed(4)}`).join(", ") : "n/a"}`,
+    `Mix RMS ${done ? done.mixRms.toFixed(4) : "n/a"}, residual RMS (mix minus sum of stems) ${done ? done.residualRms.toFixed(4) : "n/a"}`,
     `Storage: ${storage || "n/a"}`,
     `ORT messages during session create: ${model?.ortMessages.length ? `\n  ${model.ortMessages.join("\n  ")}` : "none"}`,
     `Errors: ${errors.length ? `\n${errors.join("\n")}` : "none"}`,
