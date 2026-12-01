@@ -108,7 +108,6 @@ def separate_song(job_id: str, song_hash: str):
     memory=512,
     max_containers=2,
     timeout=60,
-    retries=0,
     scaledown_window=5,
 )
 # Modal's proxy refuses a request without the workspace's proxy auth token

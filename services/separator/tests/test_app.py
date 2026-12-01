@@ -49,7 +49,9 @@ def test_endpoint_runs_without_a_gpu():
     assert "gpu" not in endpoint
     assert endpoint["image"] == "cpu_image"
     assert int(endpoint["timeout"]) <= 60
-    assert endpoint["retries"] == "0"
+    # Modal refuses any retries setting on a web function, 0 included, and
+    # never retries a web request.
+    assert "retries" not in endpoint
     assert int(endpoint["max_containers"]) <= 2
     assert float(endpoint["cpu"]) <= 0.25
     assert int(endpoint["memory"]) <= 512
