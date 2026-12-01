@@ -1,0 +1,273 @@
+import type { CacheEntry, ModelId, Stage } from "@stem-player-web/core";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { stemApi } from "../lib/stemApi";
+import { TURNSTILE_ACTION } from "../lib/stemApi/jobs";
+import { checkSong } from "../lib/stemApi/separate";
+
+// Pick a song, then make its stems on the server: the desktop's Song row and
+// Separate button, with its progress bar. The state lives in a hook on the
+// page, so the activity line over the device can follow the job too.
+
+const MODEL: ModelId = "htdemucs";
+const SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
+
+// The bar's label for each stage. Before the first one the song is being
+// checked and the bot check run, which reads the same as the worker starting.
+const STAGE_LABELS: Record<Stage | "ready", string> = {
+  ready: "Getting ready…",
+  uploading: "Uploading…",
+  queued: "Waiting in line…",
+  starting: "Getting ready…",
+  separating: "Separating…",
+};
+
+const NOT_CONFIGURED = "Making stems isn't set up on this deploy.";
+const BOT_CHECK_FAILED = "The bot check didn't pass. Try again.";
+const BOT_CHECK_UNAVAILABLE = "The bot check didn't load. A content blocker might be stopping it.";
+
+export function fmtDur(s: number) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return `${m}:${(s % 60).toString().padStart(2, "0")}`;
+}
+
+/** The desktop's footnote under the bar: time in this stage, and a guess at what's left once there's enough to go on. */
+export function timing(elapsedSec: number, progress: number) {
+  let etaSec = progress > 0.05 && elapsedSec > 2 ? (elapsedSec * (1 - progress)) / progress : null;
+  if (etaSec != null && etaSec >= 30) etaSec = Math.round(etaSec / 5) * 5;
+  return `${fmtDur(elapsedSec)} elapsed${etaSec != null ? ` · ~${fmtDur(etaSec)} left` : " · estimating…"}`;
+}
+
+// --- Turnstile ---------------------------------------------------------------
+
+type Turnstile = NonNullable<Window["turnstile"]>;
+type TokenResult = { ok: true; token: string } | { ok: false; message: string };
+
+let turnstileScript: Promise<Turnstile> | null = null;
+
+// The same script and options as the feedback form. It loads when the first
+// separation starts, so a visit that never makes stems never talks to
+// Cloudflare. If the feedback form already loaded it, that copy is used.
+function loadTurnstile() {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  turnstileScript ??= new Promise<Turnstile>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.async = true;
+    script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("the script loaded without window.turnstile")));
+    script.onerror = () => {
+      turnstileScript = null;
+      script.remove();
+      reject(new Error("the script didn't load"));
+    };
+    document.head.append(script);
+  });
+  return turnstileScript;
+}
+
+// The widget renders on the first separation and is reset after each token,
+// since a token is good once. It only shows itself when Cloudflare wants an
+// interaction.
+function useTurnstile(container: RefObject<HTMLDivElement | null>) {
+  const widget = useRef<{ api: Turnstile; id: string } | null>(null);
+  const pending = useRef<((result: TokenResult) => void) | null>(null);
+
+  const settle = useCallback((result: TokenResult) => {
+    const resolve = pending.current;
+    pending.current = null;
+    resolve?.(result);
+  }, []);
+
+  useEffect(
+    () => () => {
+      settle({ ok: false, message: BOT_CHECK_FAILED });
+      widget.current?.api.remove(widget.current.id);
+      widget.current = null;
+    },
+    [settle],
+  );
+
+  return useCallback(async (): Promise<TokenResult> => {
+    if (!SITE_KEY) return { ok: false, message: NOT_CONFIGURED };
+    if (!widget.current) {
+      let api: Turnstile;
+      try {
+        api = await loadTurnstile();
+      } catch (err) {
+        console.warn("[separate] Turnstile:", err instanceof Error ? err.message : err);
+        return { ok: false, message: BOT_CHECK_UNAVAILABLE };
+      }
+      if (!container.current) return { ok: false, message: BOT_CHECK_UNAVAILABLE };
+      const id = api.render(container.current, {
+        sitekey: SITE_KEY,
+        action: TURNSTILE_ACTION,
+        theme: "dark",
+        execution: "execute",
+        appearance: "interaction-only",
+        retry: "never",
+        callback: (token) => settle({ ok: true, token }),
+        "error-callback": () => settle({ ok: false, message: BOT_CHECK_FAILED }),
+        "timeout-callback": () => settle({ ok: false, message: BOT_CHECK_FAILED }),
+      });
+      if (!id) return { ok: false, message: BOT_CHECK_UNAVAILABLE };
+      widget.current = { api, id };
+    }
+    const { api, id } = widget.current;
+    return new Promise((resolve) => {
+      pending.current = (result) => {
+        api.reset(id);
+        resolve(result);
+      };
+      api.execute(id);
+    });
+  }, [container, settle]);
+}
+
+// --- the separation ----------------------------------------------------------
+
+export interface Separation {
+  file: File | null;
+  busy: boolean;
+  stage: Stage | null;
+  progress: number;
+  error: string;
+  // Seconds in the current stage, ticking once a second while busy.
+  elapsedSec: number;
+  // The line over the device while a job runs, or "".
+  activity: string;
+  widgetRef: RefObject<HTMLDivElement | null>;
+  choose: () => Promise<void>;
+  start: () => Promise<void>;
+}
+
+/**
+ * `open` is the page's openSong, so a separated song, or one already in the
+ * cache, loads the same way as every other. `onFail` opens the menu, as the
+ * desktop did, in case it was closed while the job ran.
+ */
+export function useSeparation(open: (entry: CacheEntry) => Promise<void>, onFail: () => void): Separation {
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<Stage | null>(null);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState("");
+  const [stageStart, setStageStart] = useState(0);
+  const [now, setNow] = useState(0);
+  // busy only changes on the next render, and a quick double tap lands before it.
+  const running = useRef(false);
+  const widgetRef = useRef<HTMLDivElement>(null);
+  const getToken = useTurnstile(widgetRef);
+
+  useEffect(() => {
+    if (!busy) return undefined;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [busy]);
+
+  // Each stage has a bar of its own, so its time is counted from its own start.
+  useEffect(() => {
+    const offStage = stemApi.onStage((next) => {
+      setStage(next);
+      setProgress(0);
+      setStageStart(Date.now());
+      setNow(Date.now());
+    });
+    const offProgress = stemApi.onProgress((value) => setProgress(typeof value === "number" ? value : 0));
+    return () => {
+      offStage();
+      offProgress();
+    };
+  }, []);
+
+  const choose = useCallback(async () => {
+    if (running.current) return;
+    const picked = await stemApi.pickFile();
+    if (!picked) return;
+    setFile(picked);
+    setError("");
+    const cached = await stemApi.findCached(picked, MODEL);
+    if (cached) await open(cached);
+  }, [open]);
+
+  const start = useCallback(async () => {
+    if (!file || running.current) return;
+    running.current = true;
+    setBusy(true);
+    setStage(null);
+    setProgress(0);
+    setError("");
+    setStageStart(Date.now());
+    setNow(Date.now());
+
+    // The checks that need nothing from the server go first, so a wrong file
+    // doesn't spend a bot check. separate() makes them again, with the length.
+    const problem = checkSong(file, null);
+    const token: TokenResult = problem ? { ok: false, message: problem } : await getToken();
+    const res = token.ok ? await stemApi.separate(file, MODEL, token.token) : token;
+    running.current = false;
+    setBusy(false);
+    if (res.ok) {
+      await open(res.entry);
+    } else if (!("canceled" in res)) {
+      setError(res.message);
+      onFail();
+    }
+  }, [file, getToken, open, onFail]);
+
+  const elapsedSec = busy && stageStart ? Math.max(0, (now - stageStart) / 1000) : 0;
+  const pct = Math.round(progress * 100);
+  let activity = "";
+  if (busy) activity = `${stage === "separating" && file ? `Separating “${file.name}”…` : STAGE_LABELS[stage ?? "ready"]} ${pct}%`;
+
+  return { file, busy, stage, progress, error, elapsedSec, activity, widgetRef, choose, start };
+}
+
+// --- the panel ---------------------------------------------------------------
+
+export interface SeparatePanelProps {
+  separation: Separation;
+  // Another song is loading.
+  disabled: boolean;
+}
+
+export default function SeparatePanel({ separation, disabled }: SeparatePanelProps) {
+  const { file, busy, stage, progress, error, elapsedSec, widgetRef, choose, start } = separation;
+  const pct = Math.round(progress * 100);
+
+  return (
+    <section className="section">
+      <div className="group">
+        <div className="group-row">
+          <span className="row-label">Song</span>
+          <span className="row-value" title={file?.name ?? ""}>
+            {file ? file.name : <span className="dim">None</span>}
+          </span>
+          <button className="choose" onClick={choose} disabled={busy || disabled}>
+            Choose…
+          </button>
+        </div>
+      </div>
+
+      {busy ? (
+        <div className="progress" role="status">
+          <div className="progress-line">
+            <span>{STAGE_LABELS[stage ?? "ready"]}</span>
+            <span className="dim">{pct}%</span>
+          </div>
+          <div className="bar">
+            <div className="bar-fill" style={{ width: `${pct}%` }} />
+          </div>
+          <p className="footnote">{timing(elapsedSec, progress)}</p>
+        </div>
+      ) : (
+        <button className="primary go" onClick={start} disabled={!file || disabled}>
+          Separate
+        </button>
+      )}
+
+      <div ref={widgetRef} className="separate-turnstile" />
+      {error && <p className="err">{error}</p>}
+    </section>
+  );
+}
