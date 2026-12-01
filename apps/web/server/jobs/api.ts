@@ -205,8 +205,11 @@ export function createJobsApi({
   deadlineMs = DEADLINE_MS,
 }: JobsOptions = {}) {
   const production = env.VERCEL_ENV === "production";
-  // Off Vercel, with no Upstash keys, `next dev` keeps jobs in memory.
-  const redis = givenRedis !== undefined ? givenRedis : (upstashFromEnv(env, fetch) ?? (env.VERCEL === "1" ? null : memoryRedis(now)));
+  // Off Vercel, with no Upstash keys, `next dev` keeps jobs in memory. Any sign
+  // of a Vercel environment refuses instead: each instance would get its own
+  // empty kill switch and limits.
+  const onVercel = Boolean(env.VERCEL || env.VERCEL_ENV);
+  const redis = givenRedis !== undefined ? givenRedis : (upstashFromEnv(env, fetch) ?? (onVercel ? null : memoryRedis(now)));
   const separator = givenSeparator !== undefined ? givenSeparator : separatorFromEnv(env, fetch);
 
   // Turnstile's answer has to name the separate action and one of the site's

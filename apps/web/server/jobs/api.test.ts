@@ -131,6 +131,20 @@ describe("configuration", () => {
     expect(JSON.parse(res.body).error).toBe("not_configured");
   });
 
+  test.each([[{ VERCEL: "1" }], [{ VERCEL_ENV: "production" }], [{ VERCEL_ENV: "preview" }]])(
+    "never keeps jobs in memory in a Vercel environment (%o)",
+    async (vercel) => {
+      const handle = createJobsApi({ env: { TURNSTILE_SECRET_KEY: TEST_SECRET, ...vercel }, log: quiet, storage: mockStorage(), separator: mockSeparator });
+      const res = await handle(call("GET", ["3b241101-e2bb-4255-8caf-4136c566a962"]));
+      expect(JSON.parse(res.body).error).toBe("not_configured");
+    },
+  );
+
+  test("keeps jobs in memory for a plain local run", async () => {
+    const handle = createJobsApi({ env: { TURNSTILE_SECRET_KEY: TEST_SECRET }, log: quiet, storage: mockStorage(), separator: mockSeparator });
+    expect((await handle(call("GET", ["3b241101-e2bb-4255-8caf-4136c566a962"]))).status).toBe(404);
+  });
+
   test("refuses to run when production has no usable worker settings", async () => {
     expect((await api({ separator: null })(post(SONG))).status).toBe(500);
   });
