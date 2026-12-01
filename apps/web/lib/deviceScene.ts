@@ -516,7 +516,15 @@ export async function createDeviceScene(
       if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < g.slop) return;
       g.moved = true;
       clearTimeout(g.holdTimer);
-      if (g.arm) grooves.drag();
+      // Motion counts from where the slop ran out, not from the press, so a
+      // touch's wider slop doesn't land as one jump in the turn or the volume.
+      g.lastX = e.clientX;
+      g.lastY = e.clientY;
+      if (g.arm) {
+        const point = surfacePoint(e, g.arm);
+        if (point) g.startAlong = point.dot(g.arm.axis);
+        grooves.drag();
+      }
       if (g.button) {
         g.button.target = 0;
         invalidate();
