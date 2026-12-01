@@ -1,0 +1,8 @@
+# The endpoint's image, which the GPU image is built on. Constrained by the GPU
+# lock so the packages both share (anyio, idna, typing-extensions) match.
+#
+# Compile with:
+#   uv pip compile requirements-cpu.in -o requirements-cpu.txt --generate-hashes \
+#     --python-version 3.13 --python-platform x86_64-manylinux_2_28 -c requirements-gpu.txt
+boto3==1.44.15
+fastapi==0.165.0
