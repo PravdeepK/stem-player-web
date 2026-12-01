@@ -6,6 +6,14 @@ from .contract import HASH_LENGTH, MAX_UPLOAD_BYTES, STEM_CONTENT_TYPE, Separati
 
 CHUNK_BYTES = 1 << 20
 
+# Every R2 call is bounded by these, so the GPU function can tell whether one
+# more call fits before its deadline. CALL_WORST is two attempts of a connect
+# plus a stalled read, and a little for the backoff between them.
+CONNECT_TIMEOUT = 3
+READ_TIMEOUT = 10
+MAX_ATTEMPTS = 2
+CALL_WORST = MAX_ATTEMPTS * (CONNECT_TIMEOUT + READ_TIMEOUT) + 4
+
 
 def make_client(account_id, access_key_id, secret_access_key):
     import boto3
@@ -23,7 +31,9 @@ def make_client(account_id, access_key_id, secret_access_key):
         config=Config(
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
-            retries={"max_attempts": 3, "mode": "standard"},
+            connect_timeout=CONNECT_TIMEOUT,
+            read_timeout=READ_TIMEOUT,
+            retries={"total_max_attempts": MAX_ATTEMPTS, "mode": "standard"},
         ),
     )
 

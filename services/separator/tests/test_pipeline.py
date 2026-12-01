@@ -21,13 +21,19 @@ REQUEST = {"jobId": JOB_ID, "uploadKey": upload_key(JOB_ID), "model": "htdemucs"
 class FakeTools:
     """ffprobe and ffmpeg, answering the way the real ones would for a song of `seconds`."""
 
-    def __init__(self, seconds=200.0, fail=None):
+    def __init__(self, seconds=200.0, fail=None, on_encode=None):
         self.seconds = seconds
         self.fail = fail
+        self.on_encode = on_encode
         self.calls = []
+        self.encode_timeouts = []
 
-    def __call__(self, cmd, **_kwargs):
+    def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
+        if "aac" in cmd:
+            self.encode_timeouts.append(kwargs["timeout"])
+            if self.on_encode:
+                self.on_encode()
         step = "probe" if cmd[0] == "ffprobe" else "encode" if "aac" in cmd else "decode"
         if step == self.fail:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed")
@@ -292,10 +298,12 @@ def test_separate_py_rejects_other_models(tmp_path):
 # --- the GPU function ---------------------------------------------------------
 
 
-def fake_separate(events=(), error=None):
+def fake_separate(events=(), error=None, then=None):
     def separate(cmd, on_event, timeout):
         assert cmd[-2:] == ["htdemucs", "cuda"]
         assert timeout > 0
+        if then:
+            then()
         for event in events:
             on_event(event)
         if error:
@@ -312,12 +320,74 @@ def fake_separate(events=(), error=None):
     return separate
 
 
-def separate_song(bucket, jobs, tmp_path, *, expected=HASH, tools=None, separate=None, deadline=None):
+def separate_song(bucket, jobs, tmp_path, *, expected=HASH, tools=None, separate=None, deadline=None,
+                  clock=time.monotonic):
     return pipeline.run_separation(
         JOB_ID, expected, bucket=bucket, jobs=jobs, workdir=str(tmp_path),
-        deadline=deadline or time.monotonic() + 280, run=tools or FakeTools(),
-        separate=separate or fake_separate(),
+        deadline=deadline or clock() + 280, run=tools or FakeTools(),
+        separate=separate or fake_separate(), clock=clock,
     )
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        def step():
+            self.now += seconds
+
+        return step
+
+
+def test_encodes_get_only_the_time_left(jobs, redis, tmp_path):
+    clock = FakeClock()
+    tools = FakeTools()
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    separate_song(bucket, jobs, tmp_path, tools=tools, clock=clock, deadline=150,
+                  separate=fake_separate(then=clock.advance(100)))
+    assert tools.encode_timeouts == [150 - 100 - pipeline.r2.CALL_WORST] * 4
+    assert record(redis)["state"] == "done"
+
+
+def test_no_time_left_to_encode_is_a_timeout(jobs, redis, tmp_path):
+    clock = FakeClock()
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    separate_song(bucket, jobs, tmp_path, clock=clock, deadline=150,
+                  separate=fake_separate(then=clock.advance(130)))
+    assert bucket.puts == []
+    assert record(redis)["state"] == "failed" and record(redis)["code"] == "timeout"
+
+
+def test_slow_encodes_near_the_deadline_end_as_a_timeout(jobs, redis, tmp_path):
+    # Each encode eats 10 s of a 40 s budget, which leaves no room for an upload.
+    clock = FakeClock()
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    tools = FakeTools(on_encode=clock.advance(10))
+    separate_song(bucket, jobs, tmp_path, tools=tools, clock=clock, deadline=150,
+                  separate=fake_separate(then=clock.advance(110)))
+    assert bucket.puts == []
+    assert record(redis)["code"] == "timeout"
+
+
+def test_slow_uploads_stop_before_the_deadline(jobs, redis, tmp_path):
+    clock = FakeClock()
+
+    class SlowBucket(FakeBucket):
+        def put_stem(self, key, path):
+            clock.now += 25
+            super().put_stem(key, path)
+
+    bucket = SlowBucket({upload_key(JOB_ID): SONG})
+    separate_song(bucket, jobs, tmp_path, clock=clock, deadline=150,
+                  separate=fake_separate(then=clock.advance(60)))
+    # 90 s left and 25 s per upload: the fourth would start with 15 s left.
+    assert len(bucket.puts) == 3
+    assert clock.now <= 150
+    assert record(redis)["code"] == "timeout"
 
 
 def test_gpu_writes_four_aac_stems_and_finishes(jobs, redis, tmp_path):

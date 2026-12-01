@@ -8,13 +8,17 @@ from .contract import MAX_SONG_SECONDS, SeparationError
 
 SAMPLE_RATE = 44_100
 AAC_BITRATE = "192k"
+# Longest one stem's encode may take. A 10-minute stem takes a few seconds.
+ENCODE_CAP = 60
 
 
 def run_tool(cmd, code, message, timeout, run=subprocess.run):
+    if timeout <= 0:
+        raise SeparationError("timeout", f"no time left to run {cmd[0]}")
     try:
         result = run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        raise SeparationError("timeout", f"{cmd[0]} took longer than {timeout} s") from exc
+        raise SeparationError("timeout", f"{cmd[0]} took longer than {timeout:.0f} s") from exc
     if result.returncode != 0:
         print(f"{cmd[0]} failed:", result.stderr.strip(), flush=True)
         raise SeparationError(code, message)
@@ -91,7 +95,7 @@ def decode_to_wav(src, dest, run=subprocess.run):
     return seconds
 
 
-def encode_stem(src, dest, run=subprocess.run):
+def encode_stem(src, dest, run=subprocess.run, timeout=ENCODE_CAP):
     run_tool(
         [
             "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src,
@@ -99,6 +103,6 @@ def encode_stem(src, dest, run=subprocess.run):
         ],
         "write",
         "a stem couldn't be encoded",
-        timeout=60,
+        timeout=min(ENCODE_CAP, timeout),
         run=run,
     )

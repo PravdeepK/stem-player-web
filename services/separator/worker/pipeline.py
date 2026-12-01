@@ -12,8 +12,9 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
-from . import audio
+from . import audio, r2
 from .contract import (
     ERROR_CODES,
     JOB_ID_PATTERN,
@@ -36,7 +37,10 @@ SEPARATE_SHARE = 0.9
 # spends Upstash commands.
 PROGRESS_INTERVAL = 1.5
 # Seconds kept back from separate.py for encoding and uploading four stems.
-ENCODE_RESERVE = 45
+# The four encodes run side by side, so this is one encode plus four uploads
+# with room to spare. If they turn out slower, the per-step checks still end
+# the job as a timeout before the deadline.
+ENCODE_RESERVE = 60
 
 
 def check_token(header, secret):
@@ -234,12 +238,21 @@ def run_separation(job_id, expected_hash, *, bucket, jobs, workdir, deadline, de
         cmd = [sys.executable, SEPARATE_PY, wav_path, out_dir, "htdemucs", device]
         wavs = separate(cmd, on_event, timeout=deadline - clock() - ENCODE_RESERVE)
 
+        # Each step below only starts if its worst case still fits before the
+        # deadline, so the job always ends in a state the page can see.
+        m4as = {stem: os.path.join(out_dir, f"{stem}.m4a") for stem in STEM_NAMES}
+        encode_timeout = deadline - clock() - r2.CALL_WORST
+        with ThreadPoolExecutor(len(STEM_NAMES)) as pool:
+            encodes = [pool.submit(audio.encode_stem, wavs[stem], m4as[stem], run=run, timeout=encode_timeout)
+                       for stem in STEM_NAMES]
+            for encode in encodes:
+                encode.result()
+
         keys = stem_keys(song_hash)
         for index, stem in enumerate(STEM_NAMES):
-            if clock() > deadline:
-                raise SeparationError("timeout", "writing the stems took too long")
-            m4a_path = os.path.join(out_dir, f"{stem}.m4a")
-            audio.encode_stem(wavs[stem], m4a_path, run=run)
+            if deadline - clock() < r2.CALL_WORST:
+                raise SeparationError("timeout", "no time left to store the stems")
+            m4a_path = m4as[stem]
             try:
                 bucket.put_stem(keys[stem], m4a_path)
             except Exception as exc:

@@ -6,7 +6,7 @@ from botocore.stub import ANY, Stubber
 
 from conftest import FakeBucket, StreamingBody, song_hash
 from worker.contract import SeparationError, stem_keys
-from worker.r2 import Bucket, hash_chunks, make_client
+from worker.r2 import CALL_WORST, Bucket, hash_chunks, make_client
 
 HASH = "0123456789abcdef0123456789abcdef"
 
@@ -35,6 +35,13 @@ def stubbed():
     client = make_client("account", "key", "secret")
     with Stubber(client) as stub:
         yield Bucket(client, "stems-bucket"), stub
+
+
+def test_every_r2_call_is_bounded():
+    config = make_client("account", "key", "secret").meta.config
+    assert (config.connect_timeout, config.read_timeout) == (3, 10)
+    assert config.retries["total_max_attempts"] == 2
+    assert 2 * (3 + 10) <= CALL_WORST
 
 
 def test_download_hashes_what_r2_sends(stubbed, tmp_path):

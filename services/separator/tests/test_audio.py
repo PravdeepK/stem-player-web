@@ -89,6 +89,27 @@ def test_a_hung_tool_is_a_timeout():
     assert exc.value.code == "timeout"
 
 
+def test_encode_with_no_time_left_never_runs():
+    def run(cmd, **_kwargs):
+        raise AssertionError("ffmpeg ran")
+
+    with pytest.raises(SeparationError) as exc:
+        audio.encode_stem("vocals.wav", "vocals.m4a", run=run, timeout=-1)
+    assert exc.value.code == "timeout"
+
+
+def test_encode_timeout_is_capped():
+    seen = []
+
+    def run(cmd, **kwargs):
+        seen.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    audio.encode_stem("vocals.wav", "vocals.m4a", run=run, timeout=500)
+    audio.encode_stem("vocals.wav", "vocals.m4a", run=run, timeout=12)
+    assert seen == [audio.ENCODE_CAP, 12]
+
+
 def test_failed_encode_is_a_write_error():
     with pytest.raises(SeparationError) as exc:
         audio.encode_stem("vocals.wav", "vocals.m4a", run=fake_run(returncode=1))

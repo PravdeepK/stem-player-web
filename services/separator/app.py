@@ -80,6 +80,10 @@ def jobs():
     image=gpu_image,
     secrets=secrets,
     gpu="T4",
+    # Demucs does its STFTs on the CPU, and the four AAC encodes after it run
+    # side by side, one core each. A T4 second costs several times what these
+    # cores do, so the shorter wall time pays for them.
+    cpu=4.0,
     memory=4096,
     max_containers=1,
     timeout=GPU_TIMEOUT,
