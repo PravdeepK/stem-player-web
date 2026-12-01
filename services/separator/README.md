@@ -25,7 +25,7 @@ They need Python 3.13 and nothing else: no torch, no GPU and no Modal account. T
 ```sh
 cd services/separator
 python3.13 -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/pip install --require-hashes -r requirements-dev.txt
 .venv/bin/python -m pytest
 ```
 
@@ -45,7 +45,7 @@ The repo's CI only runs the JavaScript checks. A job for these would be:
         with:
           python-version: "3.13"
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - run: pip install -r requirements-dev.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
       - run: python -m pytest
 ```
 

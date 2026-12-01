@@ -73,11 +73,12 @@ def test_both_need_the_secret():
 
 
 def test_every_pin_is_exact():
-    for name in ("requirements-gpu.txt", "requirements-cpu.txt"):
+    for name in ("requirements-gpu.txt", "requirements-cpu.txt", "requirements-dev.txt"):
         pins = re.findall(r"^([A-Za-z0-9_.\-\[\]]+)(\S*) \\$", (HERE / name).read_text(), re.M)
         assert pins, name
         for package, spec in pins:
             assert spec.startswith("=="), f"{name}: {package}{spec}"
+        assert "--hash=sha256:" in (HERE / name).read_text()
 
 
 def test_gpu_lock_keeps_the_desktop_versions():
