@@ -176,7 +176,7 @@ export function normaliseType(value: unknown): UploadContentType | null {
   return (UPLOAD_CONTENT_TYPES as readonly string[]).includes(type) ? (type as UploadContentType) : null;
 }
 
-type Checked ={ ok: true; request: PendingUpload & { hash?: string } } | { ok: false; status: number; code: ErrorCode; field?: string };
+type Checked = { ok: true; request: PendingUpload & { hash?: string } } | { ok: false; status: number; code: ErrorCode; field?: string };
 
 function checkCreate(input: unknown): Checked {
   if (!input || typeof input !== "object") return { ok: false, status: 400, code: "invalid_field" };

@@ -241,7 +241,7 @@ export function createSeparate(deps: SeparateDeps) {
   };
 }
 
-// --- browser pieces ---------------------------------------------------------
+// What the page itself uses; the tests hand createSeparate stand-ins for these.
 
 // fetch can't report upload progress, XHR can.
 function xhrUpload(url: string, file: File, contentType: string, onProgress: (value: number) => void): Promise<void> {
