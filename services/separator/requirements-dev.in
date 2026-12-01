@@ -1,0 +1,8 @@
+# The tests and the deploy, on any machine: no torch and no GPU. boto3 is here
+# for botocore's Stubber, which stands in for R2, and modal for `modal deploy`.
+#
+# Compile with:
+#   uv pip compile requirements-dev.in -o requirements-dev.txt --universal --python-version 3.13
+pytest==9.2.0
+boto3==1.44.15
+modal==1.6.4

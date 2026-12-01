@@ -1,0 +1,62 @@
+"""The job record in Upstash Redis, over its REST API.
+
+The API creates the record with its TTL; this side only ever rewrites it.
+SET ... XX KEEPTTL means a record that has already expired stays gone instead
+of coming back without a TTL.
+"""
+
+import json
+import urllib.request
+
+from .contract import job_key, job_status, now_ms
+
+
+def post_json(url, token, payload, timeout=10):
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
+class RedisError(Exception):
+    pass
+
+
+class JobStore:
+    def __init__(self, url, token, send=post_json, clock=now_ms):
+        self.url = url.rstrip("/")
+        self.token = token
+        self.send = send
+        self.clock = clock
+
+    def command(self, *args):
+        reply = self.send(self.url, self.token, [str(arg) for arg in args])
+        if "error" in reply:
+            raise RedisError(reply["error"])
+        return reply.get("result")
+
+    def read(self, job_id):
+        raw = self.command("GET", job_key(job_id))
+        return json.loads(raw) if raw is not None else None
+
+    def write(self, job_id, state, **changes):
+        """Moves the job on. Returns False if the record has already expired."""
+        record = self.read(job_id)
+        if record is None:
+            return False
+        status = job_status(record, state=state, updated_at=self.clock(), **changes)
+        self.command("SET", job_key(job_id), json.dumps(status), "XX", "KEEPTTL")
+        return True
+
+    def running(self, job_id, **changes):
+        return self.write(job_id, "running", **changes)
+
+    def done(self, job_id, song_hash, stems):
+        return self.write(job_id, "done", hash=song_hash, stems=stems, progress=1)
+
+    def failed(self, job_id, code):
+        return self.write(job_id, "failed", code=code)
