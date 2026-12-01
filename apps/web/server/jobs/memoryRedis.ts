@@ -25,6 +25,7 @@ export function memoryRedis(now: () => number = Date.now): Redis {
   function set(key: string, value: string, options: (string | number)[]) {
     const flags = options.map((option) => String(option).toUpperCase());
     if (flags.includes("NX") && get(key)) return null;
+    if (flags.includes("XX") && !get(key)) return null;
     const ex = flags.indexOf("EX");
     const expiresAt = ex >= 0 ? now() + Number(options[ex + 1]) * 1000 : flags.includes("KEEPTTL") ? (get(key)?.expiresAt ?? null) : null;
     store.set(key, { value, expiresAt });

@@ -241,8 +241,13 @@ export function createJobsApi({
     return json(status, { ok: true, job, stems } satisfies JobResponse);
   }
 
-  async function writeJob(db: Redis, job: JobStatus, signal: AbortSignal) {
-    await db.command(["SET", jobKey(job.jobId), JSON.stringify(job), "KEEPTTL"], signal);
+  /**
+   * Updates a job's record and keeps its expiry. XX means a record that has
+   * already expired stays gone rather than coming back with no TTL at all.
+   * False when there was no record to update.
+   */
+  async function writeJob(db: Redis, job: JobStatus, signal: AbortSignal): Promise<boolean> {
+    return (await db.command(["SET", jobKey(job.jobId), JSON.stringify(job), "XX", "KEEPTTL"], signal)) === "OK";
   }
 
   async function create(req: JobsRequest): Promise<JobsResponse> {
@@ -368,7 +373,8 @@ export function createJobsApi({
 
     const queued: JobStatus = { ...job, state: "running", stage: "queued", progress: 0, updatedAt: now() };
     try {
-      await writeJob(db, queued, signal);
+      // The record expired after it was read, so the claim is left spent.
+      if (!(await writeJob(db, queued, signal))) return error(404, "not_found");
     } catch (err) {
       log.error("[jobs] queue:", reason(err));
       await putBack();
@@ -412,7 +418,7 @@ export function createJobsApi({
     if (reply.ok) log.log(`[jobs] ${jobId} matched cached stems`);
     else log.warn(`[jobs] worker refused ${jobId}: ${reply.code} ${reply.message}`);
     try {
-      await writeJob(db, settled, signal);
+      if (!(await writeJob(db, settled, signal))) return error(404, "not_found");
     } catch (err) {
       log.error("[jobs] couldn't save the worker's answer:", reason(err));
       return error(503, "unavailable");

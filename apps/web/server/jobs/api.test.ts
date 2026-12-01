@@ -340,6 +340,21 @@ describe("POST /api/jobs/:id/start", () => {
     expect(JSON.parse((await redisGet(jobKey(jobId)))!).state).toBe("running");
   });
 
+  test("never brings back a job record that expired mid-start", async () => {
+    const storage = fakeStorage();
+    const handle = api({ storage });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    // The record expires between the start's read and its write.
+    const command = redis.command.bind(redis);
+    redis.command = async (cmd, signal) => {
+      if (cmd[0] === "SET" && cmd[1] === jobKey(jobId)) await command(["DEL", jobKey(jobId)]);
+      return command(cmd, signal);
+    };
+    expect((await handle(call("POST", [jobId, "start"]))).status).toBe(404);
+    expect(await redisGet(jobKey(jobId))).toBeNull();
+  });
+
   test("a job that doesn't exist is not found", async () => {
     expect((await api()(call("POST", ["3b241101-e2bb-4255-8caf-4136c566a962", "start"]))).status).toBe(404);
   });
