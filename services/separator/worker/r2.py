@@ -13,6 +13,9 @@ CONNECT_TIMEOUT = 3
 READ_TIMEOUT = 10
 MAX_ATTEMPTS = 2
 CALL_WORST = MAX_ATTEMPTS * (CONNECT_TIMEOUT + READ_TIMEOUT) + 4
+# READ_TIMEOUT is per socket operation, so it catches a stalled connection but
+# not one that keeps trickling bytes. A slow, steady stem upload can outlast
+# CALL_WORST; at roughly 15 MB per stem that needs a very poor link to R2.
 
 
 def make_client(account_id, access_key_id, secret_access_key):
