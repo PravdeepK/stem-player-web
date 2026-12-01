@@ -1,0 +1,229 @@
+"""What the two Modal functions do, with R2, Redis and the GPU passed in.
+
+app.py wires these to the real services; the tests pass fakes.
+"""
+
+import hmac
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+from . import audio
+from .contract import (
+    ERROR_CODES,
+    JOB_ID_PATTERN,
+    MODEL_IDS,
+    STEM_NAMES,
+    SeparationError,
+    cached_response,
+    error_response,
+    started_response,
+    stem_keys,
+    upload_key,
+)
+
+SEPARATE_PY = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "separate.py")
+
+# separate.py's own progress fills the bar up to here; encoding and uploading
+# the four stems take the rest.
+SEPARATE_SHARE = 0.9
+# The page polls every 2 s, so writing progress more often than this only
+# spends Upstash commands.
+PROGRESS_INTERVAL = 1.5
+# Seconds kept back from separate.py for encoding and uploading four stems.
+ENCODE_RESERVE = 45
+
+
+def check_token(header, secret):
+    """True when the Authorization header carries the shared secret."""
+    if not secret or not header or not header.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(header[len("Bearer "):].encode(), secret.encode())
+
+
+def parse_request(body):
+    """The job id from a SeparateRequest, or an error message."""
+    if not isinstance(body, dict):
+        return None, "expected a JSON object"
+    job_id = body.get("jobId")
+    if not isinstance(job_id, str) or not JOB_ID_PATTERN.match(job_id):
+        return None, "bad jobId"
+    # Only the upload this job owns, so a caller can't point the worker at
+    # stems or another job's file.
+    if body.get("uploadKey") != upload_key(job_id):
+        return None, "uploadKey doesn't match jobId"
+    if body.get("model") not in MODEL_IDS:
+        return None, "unknown model"
+    return job_id, None
+
+
+def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir, run=subprocess.run):
+    """The endpoint: (HTTP status, SeparateResponse)."""
+    if not check_token(authorization, secret):
+        return 401, error_response("internal", "unauthorized")
+    job_id, problem = parse_request(body)
+    if problem:
+        return 400, error_response("internal", problem)
+
+    song_path = os.path.join(workdir, "upload")
+    try:
+        song_hash = bucket.download(upload_key(job_id), song_path)
+        jobs.running(job_id, hash=song_hash)
+
+        stems = bucket.cached_stems(song_hash)
+        if stems:
+            jobs.done(job_id, song_hash, stems)
+            return 200, cached_response(song_hash, stems)
+
+        # Checked here as well as on the GPU, so a song that's too long never
+        # starts a GPU container.
+        audio.check_song(song_path, run=run)
+        jobs.running(job_id, stage="queued", progress=0)
+        spawn(job_id, song_hash)
+        return 200, started_response(song_hash)
+    except SeparationError as exc:
+        jobs.failed(job_id, exc.code)
+        return 200, error_response(exc.code, exc.message)
+    except Exception:
+        # R2 or Redis itself failing. The record may not be writable either,
+        # so the API marks the job failed when it sees the 500.
+        traceback.print_exc()
+        return 500, error_response("internal", "the worker couldn't start the job")
+
+
+class Progress:
+    """Writes progress to the job record, at most every PROGRESS_INTERVAL."""
+
+    def __init__(self, jobs, job_id, clock=time.monotonic):
+        self.jobs = jobs
+        self.job_id = job_id
+        self.clock = clock
+        self.last = None
+
+    def stage(self, stage):
+        self.jobs.running(self.job_id, stage=stage, progress=0)
+        self.last = self.clock()
+
+    def value(self, value, force=False):
+        now = self.clock()
+        if force or self.last is None or now - self.last >= PROGRESS_INTERVAL:
+            self.jobs.running(self.job_id, progress=round(value, 4))
+            self.last = now
+
+
+def run_separate_py(cmd, on_event, timeout):
+    """Runs separate.py, handing each JSON line to on_event, and returns the
+    "done" message's stems. Kills it if it outlives `timeout` seconds."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+    lines = queue.Queue()
+
+    def pump():
+        for line in proc.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+    deadline = time.monotonic() + timeout
+    stems = None
+    error = None
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty
+            line = lines.get(timeout=remaining)
+            if line is None:
+                break
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                print("separate.py:", line.rstrip(), flush=True)
+                continue
+            if event.get("type") == "done":
+                stems = event.get("stems")
+            elif event.get("type") == "error":
+                error = event
+            else:
+                on_event(event)
+        proc.wait(timeout=max(1, deadline - time.monotonic()))
+    except (queue.Empty, subprocess.TimeoutExpired) as exc:
+        proc.kill()
+        proc.wait()
+        raise SeparationError("timeout", "separation took too long") from exc
+
+    if error:
+        code = error.get("code") or "internal"
+        if code not in ERROR_CODES:
+            code = "internal"
+        raise SeparationError(code, error.get("message") or "separation failed")
+    if proc.returncode != 0 or not stems or set(stems) != set(STEM_NAMES):
+        raise SeparationError("internal", f"separate.py exited with {proc.returncode} and no stems")
+    return stems
+
+
+def run_separation(job_id, expected_hash, *, bucket, jobs, workdir, deadline, device="cuda",
+                   run=subprocess.run, separate=run_separate_py, clock=time.monotonic):
+    """The GPU function's body. Every outcome ends in the job record."""
+    progress = Progress(jobs, job_id, clock=clock)
+    try:
+        progress.stage("starting")
+        song_path = os.path.join(workdir, "upload")
+        song_hash = bucket.download(upload_key(job_id), song_path)
+        # The presigned PUT stays valid for a few minutes, so the file could
+        # have been replaced since the endpoint hashed it. Stems are only ever
+        # stored under the hash of the bytes separated here.
+        if song_hash != expected_hash:
+            raise SeparationError("internal", "the upload changed after it was checked")
+
+        # Another job may have finished the same song while this one queued.
+        stems = bucket.cached_stems(song_hash)
+        if stems:
+            jobs.done(job_id, song_hash, stems)
+            return stems
+
+        audio.check_song(song_path, run=run)
+        wav_path = os.path.join(workdir, "song.wav")
+        audio.decode_to_wav(song_path, wav_path, run=run)
+
+        def on_event(event):
+            if event.get("type") == "stage" and event.get("value") == "separating":
+                progress.stage("separating")
+            elif event.get("type") == "progress":
+                progress.value(float(event["value"]) * SEPARATE_SHARE)
+
+        # Encoding and uploading need time after separate.py finishes, and the
+        # failure has to be written before Modal's own timeout kills the
+        # container, or the page would poll a running job until the record expires.
+        out_dir = os.path.join(workdir, "stems")
+        cmd = [sys.executable, SEPARATE_PY, wav_path, out_dir, "htdemucs", device]
+        wavs = separate(cmd, on_event, timeout=deadline - clock() - ENCODE_RESERVE)
+
+        keys = stem_keys(song_hash)
+        for index, stem in enumerate(STEM_NAMES):
+            if clock() > deadline:
+                raise SeparationError("timeout", "writing the stems took too long")
+            m4a_path = os.path.join(out_dir, f"{stem}.m4a")
+            audio.encode_stem(wavs[stem], m4a_path, run=run)
+            try:
+                bucket.put_stem(keys[stem], m4a_path)
+            except Exception as exc:
+                traceback.print_exc()
+                raise SeparationError("write", "a stem couldn't be stored") from exc
+            progress.value(SEPARATE_SHARE + (1 - SEPARATE_SHARE) * (index + 1) / len(STEM_NAMES), force=True)
+
+        jobs.done(job_id, song_hash, keys)
+        return keys
+    except SeparationError as exc:
+        print(f"job {job_id} failed ({exc.code}): {exc.message}", flush=True)
+        jobs.failed(job_id, exc.code)
+        return None
+    except Exception:
+        traceback.print_exc()
+        jobs.failed(job_id, "internal")
+        raise
+

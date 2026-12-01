@@ -1,0 +1,375 @@
+import json
+import os
+import subprocess
+import sys
+import textwrap
+import time
+import wave
+
+import pytest
+
+from conftest import JOB_ID, FakeBucket, record, song_hash
+from worker import pipeline
+from worker.contract import SeparationError, stem_keys, upload_key
+
+SONG = b"an mp3, honestly" * 64
+HASH = song_hash(SONG)
+SECRET = "s3cret-token"
+REQUEST = {"jobId": JOB_ID, "uploadKey": upload_key(JOB_ID), "model": "htdemucs"}
+
+
+class FakeTools:
+    """ffprobe and ffmpeg, answering the way the real ones would for a song of `seconds`."""
+
+    def __init__(self, seconds=200.0, fail=None):
+        self.seconds = seconds
+        self.fail = fail
+        self.calls = []
+
+    def __call__(self, cmd, **_kwargs):
+        self.calls.append(cmd)
+        step = "probe" if cmd[0] == "ffprobe" else "encode" if "aac" in cmd else "decode"
+        if step == self.fail:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed")
+        if step == "probe":
+            out = json.dumps({"streams": [{"codec_type": "audio"}], "format": {"duration": str(self.seconds)}})
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        dest = cmd[-1]
+        if step == "decode":
+            with wave.open(dest, "wb") as wav:
+                wav.setnchannels(2)
+                wav.setsampwidth(2)
+                wav.setframerate(100)
+                wav.writeframes(b"\0\0\0\0" * int(min(self.seconds, 601) * 100))
+        else:
+            with open(dest, "wb") as f:
+                f.write(b"aac")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+
+# --- the token --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("header", "ok"),
+    [
+        (f"Bearer {SECRET}", True),
+        (f"Bearer {SECRET}x", False),
+        (f"Bearer {SECRET[:-1]}", False),
+        (SECRET, False),
+        (f"bearer {SECRET}", False),
+        ("Bearer ", False),
+        ("", False),
+        (None, False),
+    ],
+)
+def test_token(header, ok):
+    assert pipeline.check_token(header, SECRET) is ok
+
+
+def test_no_secret_configured_lets_nobody_in():
+    assert pipeline.check_token("Bearer ", "") is False
+    assert pipeline.check_token("Bearer anything", None) is False
+
+
+def test_token_comparison_is_constant_time(monkeypatch):
+    seen = []
+    real = pipeline.hmac.compare_digest
+
+    def spy(a, b):
+        seen.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(pipeline.hmac, "compare_digest", spy)
+    pipeline.check_token(f"Bearer {SECRET}", SECRET)
+    assert seen == [(SECRET.encode(), SECRET.encode())]
+
+
+# --- the request ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        [],
+        {**REQUEST, "jobId": "../stems"},
+        {**REQUEST, "uploadKey": f"stems/{HASH}/vocals.m4a"},
+        {**REQUEST, "uploadKey": "uploads/another-job"},
+        {**REQUEST, "model": "htdemucs_ft"},
+        {k: v for k, v in REQUEST.items() if k != "model"},
+    ],
+    ids=["null", "array", "bad id", "stem key", "other upload", "ft model", "no model"],
+)
+def test_bad_requests(body):
+    assert pipeline.parse_request(body)[1]
+
+
+def test_good_request():
+    assert pipeline.parse_request(REQUEST) == (JOB_ID, None)
+
+
+# --- the endpoint -----------------------------------------------------------
+
+
+def call(bucket, jobs, tmp_path, *, body=REQUEST, auth=f"Bearer {SECRET}", tools=None):
+    spawned = []
+    status, response = pipeline.handle_separate(
+        body, auth, secret=SECRET, bucket=bucket, jobs=jobs,
+        spawn=lambda *args: spawned.append(args), workdir=str(tmp_path), run=tools or FakeTools(),
+    )
+    return status, response, spawned
+
+
+def test_wrong_token_touches_nothing(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    status, response, spawned = call(bucket, jobs, tmp_path, auth="Bearer nope")
+    assert status == 401
+    assert response["ok"] is False
+    assert spawned == [] and bucket.heads == [] and redis.calls == []
+
+
+def test_cache_hit_never_starts_the_gpu(jobs, redis, tmp_path):
+    keys = stem_keys(HASH)
+    bucket = FakeBucket({upload_key(JOB_ID): SONG, **{key: b"aac" for key in keys.values()}})
+    tools = FakeTools()
+    status, response, spawned = call(bucket, jobs, tmp_path, tools=tools)
+
+    assert status == 200
+    assert response == {"ok": True, "hash": HASH, "cached": True, "stems": keys}
+    assert spawned == []
+    assert tools.calls == []
+    stored = record(redis)
+    assert stored["state"] == "done" and stored["hash"] == HASH and stored["stems"] == keys
+
+
+def test_hash_is_the_workers_own(jobs, redis, tmp_path):
+    # Whatever the browser claimed, the key comes from the bytes in R2.
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    body = {**REQUEST, "hash": "f" * 32}
+    _status, response, spawned = call(bucket, jobs, tmp_path, body=body)
+    assert response["hash"] == HASH
+    assert spawned == [(JOB_ID, HASH)]
+
+
+def test_miss_spawns_the_gpu(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG, f"stems/{HASH}/vocals.m4a": b"aac"})
+    status, response, spawned = call(bucket, jobs, tmp_path)
+    assert status == 200
+    assert response == {"ok": True, "hash": HASH, "cached": False}
+    assert spawned == [(JOB_ID, HASH)]
+    stored = record(redis)
+    assert stored["state"] == "running" and stored["stage"] == "queued" and stored["hash"] == HASH
+
+
+def test_too_long_is_refused_before_the_gpu(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    status, response, spawned = call(bucket, jobs, tmp_path, tools=FakeTools(seconds=700))
+    assert status == 200
+    assert response["ok"] is False and response["code"] == "too_long"
+    assert spawned == []
+    assert record(redis)["state"] == "failed" and record(redis)["code"] == "too_long"
+
+
+def test_missing_upload(jobs, redis, tmp_path):
+    status, response, spawned = call(FakeBucket(), jobs, tmp_path)
+    assert response["code"] == "internal"
+    assert spawned == []
+    assert record(redis)["code"] == "internal"
+
+
+def test_storage_outage_is_a_500(jobs, tmp_path):
+    class Down(FakeBucket):
+        def exists(self, key):
+            raise ConnectionError("r2 is down")
+
+    status, response, spawned = call(Down({upload_key(JOB_ID): SONG}), jobs, tmp_path)
+    assert status == 500 and response["ok"] is False and spawned == []
+
+
+# --- separate.py as a subprocess ----------------------------------------------
+
+
+def script(tmp_path, body):
+    path = tmp_path / "fake_separate.py"
+    path.write_text(textwrap.dedent(body))
+    return [sys.executable, str(path)]
+
+
+def emit_lines(*events, exit_code=0, sleep=0):
+    lines = "\n".join(f"print({json.dumps(json.dumps(e))}, flush=True)" for e in events)
+    return f"import sys, time\n{lines}\ntime.sleep({sleep})\nsys.exit({exit_code})\n"
+
+
+DONE = {"type": "done", "stems": {s: f"/tmp/{s}.wav" for s in ("vocals", "drums", "bass", "instrumental")}}
+
+
+def test_subprocess_events_and_stems(tmp_path):
+    seen = []
+    cmd = script(tmp_path, emit_lines(
+        {"type": "progress", "value": 0.0},
+        {"type": "stage", "value": "separating"},
+        {"type": "progress", "value": 0.5},
+        DONE,
+    ))
+    stems = pipeline.run_separate_py(cmd, seen.append, timeout=30)
+    assert stems == DONE["stems"]
+    assert [e["type"] for e in seen] == ["progress", "stage", "progress"]
+
+
+@pytest.mark.parametrize(
+    ("events", "exit_code", "code"),
+    [
+        ([{"type": "error", "code": "model", "message": "could not load"}], 1, "model"),
+        ([{"type": "error", "code": "decode", "message": "bad file"}], 1, "decode"),
+        ([{"type": "error", "code": "write", "message": "disk"}], 1, "write"),
+        ([{"type": "error", "message": "an old-style error"}], 1, "internal"),
+        ([{"type": "error", "code": "gremlins", "message": "?"}], 1, "internal"),
+        ([], 1, "internal"),
+        ([{"type": "done", "stems": {"vocals": "/tmp/v.wav"}}], 0, "internal"),
+    ],
+    ids=["model", "decode", "write", "no code", "unknown code", "crash", "missing stems"],
+)
+def test_subprocess_error_mapping(tmp_path, events, exit_code, code):
+    cmd = script(tmp_path, emit_lines(*events, exit_code=exit_code))
+    with pytest.raises(SeparationError) as exc:
+        pipeline.run_separate_py(cmd, lambda _e: None, timeout=30)
+    assert exc.value.code == code
+
+
+def test_subprocess_timeout_kills_it(tmp_path):
+    cmd = script(tmp_path, emit_lines({"type": "stage", "value": "separating"}, sleep=30))
+    started = time.monotonic()
+    with pytest.raises(SeparationError) as exc:
+        pipeline.run_separate_py(cmd, lambda _e: None, timeout=1)
+    assert exc.value.code == "timeout"
+    assert time.monotonic() - started < 10
+
+
+def test_separate_py_rejects_other_models(tmp_path):
+    song = tmp_path / "song.wav"
+    song.write_bytes(b"")
+    result = subprocess.run(
+        [sys.executable, pipeline.SEPARATE_PY, str(song), str(tmp_path), "htdemucs_ft", "cuda"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2
+    assert json.loads(result.stdout) == {"type": "error", "code": "internal", "message": "unknown model: htdemucs_ft"}
+
+
+# --- the GPU function ---------------------------------------------------------
+
+
+def fake_separate(events=(), error=None):
+    def separate(cmd, on_event, timeout):
+        assert cmd[-2:] == ["htdemucs", "cuda"]
+        assert timeout > 0
+        for event in events:
+            on_event(event)
+        if error:
+            raise error
+        out_dir = cmd[-3]
+        os.makedirs(out_dir, exist_ok=True)
+        stems = {}
+        for stem in ("vocals", "drums", "bass", "instrumental"):
+            stems[stem] = os.path.join(out_dir, f"{stem}.wav")
+            with open(stems[stem], "wb") as f:
+                f.write(b"wav")
+        return stems
+
+    return separate
+
+
+def separate_song(bucket, jobs, tmp_path, *, expected=HASH, tools=None, separate=None, deadline=None):
+    return pipeline.run_separation(
+        JOB_ID, expected, bucket=bucket, jobs=jobs, workdir=str(tmp_path),
+        deadline=deadline or time.monotonic() + 280, run=tools or FakeTools(),
+        separate=separate or fake_separate(),
+    )
+
+
+def test_gpu_writes_four_aac_stems_and_finishes(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    events = [{"type": "progress", "value": 0.0}, {"type": "stage", "value": "separating"},
+              {"type": "progress", "value": 0.5}]
+    keys = separate_song(bucket, jobs, tmp_path, separate=fake_separate(events))
+
+    assert keys == stem_keys(HASH)
+    assert bucket.puts == list(stem_keys(HASH).values())
+    stored = record(redis)
+    assert stored["state"] == "done" and stored["stems"] == keys and stored["progress"] == 1
+    stages = [json.loads(c[2])["stage"] for c in redis.calls if c[0] == "SET"]
+    assert stages[0] == "starting" and "separating" in stages
+
+
+def test_gpu_refuses_a_replaced_upload(jobs, redis, tmp_path):
+    # Hashed as one song by the endpoint, then overwritten through the still
+    # valid PUT URL: nothing may be stored under either hash.
+    bucket = FakeBucket({upload_key(JOB_ID): b"a different song"})
+    assert separate_song(bucket, jobs, tmp_path) is None
+    assert bucket.puts == []
+    assert record(redis)["code"] == "internal"
+
+
+def test_gpu_uses_stems_another_job_just_finished(jobs, redis, tmp_path):
+    keys = stem_keys(HASH)
+    bucket = FakeBucket({upload_key(JOB_ID): SONG, **{key: b"aac" for key in keys.values()}})
+    tools = FakeTools()
+    assert separate_song(bucket, jobs, tmp_path, tools=tools, separate=fake_separate(error=AssertionError())) == keys
+    assert tools.calls == []
+    assert record(redis)["state"] == "done"
+
+
+@pytest.mark.parametrize(
+    ("tools", "separate", "fail_puts", "code"),
+    [
+        (FakeTools(seconds=601), None, False, "too_long"),
+        (FakeTools(fail="probe"), None, False, "decode"),
+        (FakeTools(fail="decode"), None, False, "decode"),
+        (None, fake_separate(error=SeparationError("model", "no weights")), False, "model"),
+        (None, fake_separate(error=SeparationError("timeout", "slow")), False, "timeout"),
+        (FakeTools(fail="encode"), None, False, "write"),
+        (None, None, True, "write"),
+    ],
+    ids=["too long", "probe", "decode", "model", "timeout", "encode", "upload"],
+)
+def test_gpu_error_mapping(jobs, redis, tmp_path, tools, separate, fail_puts, code):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    bucket.fail_puts = fail_puts
+    assert separate_song(bucket, jobs, tmp_path, tools=tools, separate=separate) is None
+    stored = record(redis)
+    assert stored["state"] == "failed" and stored["code"] == code
+
+
+def test_gpu_too_long_never_reaches_the_model(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    separate_song(bucket, jobs, tmp_path, tools=FakeTools(seconds=601), separate=fake_separate(error=AssertionError()))
+    assert record(redis)["code"] == "too_long"
+
+
+def test_gpu_out_of_time_before_separating(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+
+    def separate(cmd, on_event, timeout):
+        raise SeparationError("timeout", "separation took too long") if timeout <= 0 else AssertionError()
+
+    separate_song(bucket, jobs, tmp_path, separate=separate, deadline=time.monotonic() + 10)
+    assert record(redis)["code"] == "timeout"
+
+
+def test_gpu_unexpected_error_still_marks_the_job(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    with pytest.raises(RuntimeError):
+        separate_song(bucket, jobs, tmp_path, separate=fake_separate(error=RuntimeError("cuda fell over")))
+    assert record(redis)["code"] == "internal"
+
+
+def test_progress_writes_are_throttled(jobs, redis):
+    now = [0.0]
+    progress = pipeline.Progress(jobs, JOB_ID, clock=lambda: now[0])
+    progress.stage("separating")
+    for step in range(20):
+        now[0] += 0.25
+        progress.value(step / 20)
+    sets = [c for c in redis.calls if c[0] == "SET"]
+    assert len(sets) == 1 + 3
