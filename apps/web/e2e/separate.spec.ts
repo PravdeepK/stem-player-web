@@ -1,18 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
 
 // Making stems from the menu, against the mock separator and bucket that every
-// deploy but production uses. The full run needs the build made with a
-// Turnstile site key and the server holding the secret; Cloudflare's test pair
-// from .env.example passes every token:
-//
-//   NEXT_PUBLIC_TURNSTILE_SITE_KEY=1x00000000000000000000AA \
-//   TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA npm run test:e2e
-//
-// Off Vercel with no Upstash keys the jobs API keeps its records in memory.
+// deploy but production uses. playwright.config.ts gives the build and the
+// server Cloudflare's Turnstile test pair unless real keys are set, and off
+// Vercel with no Upstash keys the jobs API keeps its records in memory.
 // The browser's Turnstile script is replaced with one that hands over the
 // test token straight away; the server still checks it with Cloudflare.
 
-const hasTurnstile = !!process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
 const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/**";
 
 // A second of quiet stereo tone, as a 16-bit WAV. It stands in for the song
@@ -93,15 +87,7 @@ test("a file that isn't audio is turned down before the bot check", async ({ pag
   expect(turnstile.count).toBe(0);
 });
 
-test("a deploy with no Turnstile key says so", async ({ page }) => {
-  test.skip(hasTurnstile, "this build has a Turnstile site key");
-  await chooseSong(page);
-  await page.getByRole("button", { name: "Separate" }).click();
-  await expect(page.locator(".err")).toHaveText("Making stems isn't set up on this deploy.");
-});
-
 test.describe("with Turnstile", () => {
-  test.skip(!hasTurnstile, "set NEXT_PUBLIC_TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY to Cloudflare's test pair");
 
   test("a song goes through every stage and opens under Recent", async ({ page }) => {
     test.setTimeout(90_000);
