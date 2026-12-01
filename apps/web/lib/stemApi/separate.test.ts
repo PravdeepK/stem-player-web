@@ -1,7 +1,7 @@
 import { STEM_NAMES, stemKey, type CacheEntry, type JobStatus, type Stage, type StemMap } from "@stem-player-web/core";
 import { describe, expect, test, vi } from "vitest";
 import type { CreateJobResponse, JobResponse } from "./jobs";
-import { POLL_MS, checkSong, createSeparate, type SeparateDeps } from "./separate";
+import { POLL_MS, checkSong, contentTypeOf, createSeparate, type SeparateDeps } from "./separate";
 
 const HASH = "0123456789abcdef0123456789abcdef";
 const JOB_ID = "3b241101-e2bb-4255-8caf-4136c566a962";
@@ -59,17 +59,26 @@ describe("checkSong", () => {
   test("turns away the wrong type, an empty or huge file, and a long song", () => {
     expect(checkSong(song("notes.txt"), 10)).toMatch(/file type/);
     expect(checkSong(song("Song.mp3", 0), 10)).toMatch(/empty/);
-    expect(checkSong({ name: "big.wav", size: 100_000_001 } as File, 10)).toMatch(/100 MB/);
+    expect(checkSong({ name: "big.wav", type: "", size: 100_000_001 } as File, 10)).toMatch(/100 MB/);
     expect(checkSong(song("Song.FLAC"), 601)).toMatch(/10 minutes/);
     expect(checkSong(song("Song.m4a"), 600)).toBeNull();
     expect(checkSong(song("Song.mp4"), null)).toBeNull();
   });
 });
 
+describe("contentTypeOf", () => {
+  test("keeps a type the API takes and maps the rest from the extension", () => {
+    expect(contentTypeOf({ name: "a.wav", type: "audio/x-wav" })).toBe("audio/x-wav");
+    expect(contentTypeOf({ name: "a.flac", type: "" })).toBe("audio/flac");
+    expect(contentTypeOf({ name: "a.m4a", type: "application/octet-stream" })).toBe("audio/mp4");
+    expect(contentTypeOf({ name: "a.ogg", type: "audio/ogg" })).toBeUndefined();
+  });
+});
+
 describe("separate", () => {
   test("uploads, starts, polls and saves the stems under the song's hash", async () => {
     const { fetch, calls } = server(
-      { ok: true, cached: false, jobId: JOB_ID, uploadUrl: "https://bucket.test/uploads/x?put" },
+      { ok: true, cached: false, jobId: JOB_ID, uploadUrl: "https://bucket.test/uploads/x?put", contentType: "audio/wav" },
       { ok: true, job: job({ stage: "queued" }) },
       [{ ok: true, job: job({ stage: "starting", progress: 0.5 }) }, { ok: true, job: job({ stage: "separating", progress: 0.4 }) }, { ok: true, job: done, stems: stemUrls }],
     );
@@ -101,14 +110,14 @@ describe("separate", () => {
   });
 
   test("with no bucket behind the deploy, skips the PUT", async () => {
-    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null }, { ok: true, job: done, stems: stemUrls });
+    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, { ok: true, job: done, stems: stemUrls });
     const { api, deps } = setup(fetch);
     expect((await api.separate(song(), "htdemucs", "t")).ok).toBe(true);
     expect(deps.upload).not.toHaveBeenCalled();
   });
 
   test("names the entry by the worker's hash when the browser can't hash", async () => {
-    const { fetch, calls } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null }, { ok: true, job: done, stems: stemUrls });
+    const { fetch, calls } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, { ok: true, job: done, stems: stemUrls });
     const result = await setup(fetch, { cacheId: async () => null }).api.separate(song(), "htdemucs", "t");
     expect(result).toMatchObject({ ok: true, entry: { id: `${HASH}-htdemucs` } });
     expect(JSON.parse(calls[0].init?.body as string).hash).toBeUndefined();
@@ -129,7 +138,7 @@ describe("separate", () => {
   });
 
   test("explains a failed job by its code", async () => {
-    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null }, { ok: true, job: job({}) }, [
+    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, { ok: true, job: job({}) }, [
       { ok: true, job: job({ state: "failed", stage: "separating", code: "decode" }) },
     ]);
     expect(await setup(fetch).api.separate(song(), "htdemucs", "t")).toEqual({ ok: false, message: "That file couldn't be read as audio." });
@@ -137,24 +146,24 @@ describe("separate", () => {
 
   test("rides out a dropped poll or two", async () => {
     const offline = new TypeError("Failed to fetch");
-    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null }, { ok: true, job: job({}) }, [offline, offline, { ok: true, job: done, stems: stemUrls }]);
+    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, { ok: true, job: job({}) }, [offline, offline, { ok: true, job: done, stems: stemUrls }]);
     expect((await setup(fetch).api.separate(song(), "htdemucs", "t")).ok).toBe(true);
   });
 
   test("gives up after three dropped polls in a row", async () => {
     const offline = new TypeError("Failed to fetch");
-    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null }, { ok: true, job: job({}) }, [offline, offline, offline]);
+    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, { ok: true, job: job({}) }, [offline, offline, offline]);
     expect(await setup(fetch).api.separate(song(), "htdemucs", "t")).toMatchObject({ ok: false, message: expect.stringMatching(/reach the server/) });
   });
 
   test("stops waiting on a job that never finishes", async () => {
     const queued = { ok: true as const, job: job({}) };
-    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null }, queued, Array(500).fill(queued));
+    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, queued, Array(500).fill(queued));
     expect(await setup(fetch).api.separate(song(), "htdemucs", "t")).toEqual({ ok: false, message: "Separating took too long." });
   });
 
   test("reports a failed upload", async () => {
-    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: "https://bucket.test/u" }, { ok: true, job: done });
+    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: "https://bucket.test/u", contentType: "audio/mpeg" }, { ok: true, job: done });
     const upload = vi.fn(async () => Promise.reject(new Error("403")));
     expect(await setup(fetch, { upload }).api.separate(song(), "htdemucs", "t")).toEqual({ ok: false, message: "The upload didn't finish. Try again." });
   });

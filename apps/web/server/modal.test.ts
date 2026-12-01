@@ -70,10 +70,10 @@ describe("mock separator", () => {
     expect(mockJobView(uploading, queuedAt + 60000)).toBe(uploading);
   });
 
-  test("is used everywhere but a configured production deploy", () => {
-    const env = { SEPARATOR_URL: "https://worker.test", SEPARATOR_TOKEN: "t" };
-    expect(separatorFromEnv({ ...env, VERCEL_ENV: "production" }).mock).toBe(false);
-    expect(separatorFromEnv({ ...env, VERCEL_ENV: "preview" }).mock).toBe(true);
-    expect(separatorFromEnv({ SEPARATOR_URL: env.SEPARATOR_URL, VERCEL_ENV: "production" }).mock).toBe(true);
+  test("is used everywhere but production, and production refuses rather than mock", () => {
+    const env = { SEPARATOR_URL: "https://worker.test", SEPARATOR_TOKEN: "t".repeat(64) };
+    expect(separatorFromEnv({ ...env, VERCEL_ENV: "production" })?.mock).toBe(false);
+    expect(separatorFromEnv({ ...env, VERCEL_ENV: "preview" })?.mock).toBe(true);
+    expect(separatorFromEnv({ SEPARATOR_URL: env.SEPARATOR_URL, VERCEL_ENV: "production" })).toBeNull();
   });
 });

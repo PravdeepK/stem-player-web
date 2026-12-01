@@ -19,10 +19,11 @@ export interface CreateJobRequest {
 }
 
 // `stems` are short-lived GET URLs. A null `uploadUrl` means there's no bucket
-// behind this deploy and the upload is skipped.
+// behind this deploy and the upload is skipped. `contentType` is the declared
+// type as the API normalised and signed it, so the upload has to send it.
 export type CreateJobResponse =
   | { ok: true; cached: true; stems: StemMap<string> }
-  | { ok: true; cached: false; jobId: string; uploadUrl: string | null };
+  | { ok: true; cached: false; jobId: string; uploadUrl: string | null; contentType: string };
 
 // From both GET /api/jobs/:id and POST /api/jobs/:id/start. `stems` is there
 // once the job is done.

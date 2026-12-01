@@ -13,6 +13,7 @@ import {
   type SeparationErrorCode,
   type StemMap,
 } from "@stem-player-web/core";
+import { separatorFromEnv as separatorTarget } from "./limits";
 
 export interface Separator {
   mock: boolean;
@@ -107,9 +108,13 @@ export function mockJobView(job: JobStatus, now: number): JobStatus {
   return { ...job, state: "done", stage: "separating", progress: 1, hash, stems: stemKeys(hash), updatedAt: now };
 }
 
-/** The real worker only on the production deploy with its URL and token; the mock anywhere else. */
-export function separatorFromEnv(env: Record<string, string | undefined>, fetch?: typeof globalThis.fetch): Separator {
-  const { SEPARATOR_URL: url, SEPARATOR_TOKEN: token } = env;
-  if (env.VERCEL_ENV !== "production" || !url || !token) return mockSeparator;
-  return modalSeparator({ url, token, fetch });
+/**
+ * The mock anywhere but production, the real worker in production, and null
+ * when production's settings are missing or unsafe. Null is a refusal, never a
+ * reason to use the mock.
+ */
+export function separatorFromEnv(env: Record<string, string | undefined>, fetch?: typeof globalThis.fetch): Separator | null {
+  const target = separatorTarget(env);
+  if (!target) return null;
+  return target.mock ? mockSeparator : modalSeparator({ url: target.url, token: target.token, fetch });
 }

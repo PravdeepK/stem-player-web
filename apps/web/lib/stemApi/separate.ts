@@ -1,6 +1,10 @@
 import {
   HASH_LENGTH,
+  MAX_SONG_SECONDS,
+  MAX_UPLOAD_BYTES,
   STEM_NAMES,
+  UPLOAD_CONTENT_TYPES,
+  probeSeconds,
   type CacheEntry,
   type JobStatus,
   type ModelId,
@@ -8,11 +12,12 @@ import {
   type SeparationErrorCode,
   type Stage,
   type StemMap,
+  type UploadContentType,
+  type UploadExtension,
 } from "@stem-player-web/core";
 import { idFor } from "./cache";
 import { JOBS_URL, TURNSTILE_HEADER, type CreateJobRequest, type CreateJobResponse, type JobResponse, type JobsError } from "./jobs";
 import { saveToCache } from "./opfs";
-import { MAX_SONG_SECONDS, MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPES } from "./uploadLimitsShim";
 
 // Making stems on the server: ask whether the song is already cached, upload it
 // straight to the bucket, start the job, then poll until the stems are ready.
@@ -27,9 +32,8 @@ const MAX_WAIT_MS = 15 * 60 * 1000;
 // still running.
 const MAX_POLL_FAILURES = 3;
 
-// Sent as the declared type whatever the browser guessed, since browsers
-// disagree (audio/x-m4a, audio/x-wav, or nothing at all).
-const CONTENT_TYPES: Record<string, (typeof UPLOAD_CONTENT_TYPES)[number]> = {
+// The type to declare when the browser gave none, or one the API wouldn't take.
+const EXTENSION_TYPES: Record<UploadExtension, UploadContentType> = {
   mp3: "audio/mpeg",
   wav: "audio/wav",
   flac: "audio/flac",
@@ -63,11 +67,24 @@ export interface SeparateDeps {
 class SeparateError extends Error {}
 
 const titleOf = (name: string) => name.replace(/\.[^.]+$/, "") || name;
-const contentTypeOf = (name: string) => CONTENT_TYPES[/\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() ?? ""];
+const extensionOf = (name: string) => (/\.([a-z0-9]+)$/i.exec(name)?.[1].toLowerCase() ?? "") as UploadExtension;
+
+/**
+ * What to declare for the song: the browser's own type when the API takes it,
+ * since browsers disagree (audio/x-m4a, audio/x-wav), or else one from the
+ * extension, which covers an empty File.type. Undefined for a file that isn't
+ * an mp3, wav, flac, m4a or mp4.
+ */
+export function contentTypeOf(file: Pick<File, "name" | "type">): UploadContentType | undefined {
+  const fromExtension = EXTENSION_TYPES[extensionOf(file.name)];
+  if (!fromExtension) return undefined;
+  const own = file.type.toLowerCase();
+  return (UPLOAD_CONTENT_TYPES as readonly string[]).includes(own) ? (own as UploadContentType) : fromExtension;
+}
 
 /** The checks that can be made before anything is sent, or null when the song passes. */
 export function checkSong(file: File, seconds: number | null): string | null {
-  if (!contentTypeOf(file.name)) return "That file type isn't supported. Use mp3, wav, flac, m4a or mp4.";
+  if (!contentTypeOf(file)) return "That file type isn't supported. Use mp3, wav, flac, m4a or mp4.";
   if (file.size === 0) return "That file is empty.";
   if (file.size > MAX_UPLOAD_BYTES) return `Songs can be up to ${MAX_UPLOAD_BYTES / 1_000_000} MB.`;
   if (seconds !== null && seconds > MAX_SONG_SECONDS) return ERROR_MESSAGES.too_long;
@@ -153,7 +170,7 @@ export function createSeparate(deps: SeparateDeps) {
   async function separate(file: File, model: ModelId, turnstileToken: string): Promise<Result<{ entry: CacheEntry }>> {
     const problem = checkSong(file, await deps.songSeconds(file));
     if (problem) return { ok: false, message: problem };
-    const contentType = contentTypeOf(file.name);
+    const contentType = contentTypeOf(file)!;
 
     currentStage = null;
     setStage("uploading");
@@ -175,7 +192,8 @@ export function createSeparate(deps: SeparateDeps) {
         // A deploy with no bucket behind it has nowhere to put the song.
         if (created.uploadUrl) {
           try {
-            await deps.upload(created.uploadUrl, file, contentType, setProgress);
+            // The type as the API signed it, which may be normalised from ours.
+            await deps.upload(created.uploadUrl, file, created.contentType, setProgress);
           } catch (err) {
             console.error("[separate] upload:", err);
             throw new SeparateError("The upload didn't finish. Try again.");
@@ -230,9 +248,14 @@ function xhrUpload(url: string, file: File, contentType: string, onProgress: (va
   });
 }
 
-// The browser reads the length from the file's header without decoding the
-// audio. A format it can't open resolves to null and the worker checks instead.
-function readSongSeconds(file: File): Promise<number | null> {
+// probeSeconds reads WAV and MP4 headers exactly. For mp3 and FLAC an <audio>
+// element reads the header without decoding the audio. A song neither can
+// measure goes through, and the worker checks its length before separating.
+async function readSongSeconds(file: File): Promise<number | null> {
+  return probeSeconds(await file.arrayBuffer()) ?? mediaSeconds(file);
+}
+
+function mediaSeconds(file: File): Promise<number | null> {
   return new Promise((resolve) => {
     const audio = document.createElement("audio");
     const url = URL.createObjectURL(file);

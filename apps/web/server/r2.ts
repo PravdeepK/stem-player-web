@@ -3,7 +3,7 @@
 // SigV4 query signing is a few HMACs, which beats pulling in the AWS SDK for
 // three kinds of URL.
 import { createHash, createHmac } from "node:crypto";
-import { STEM_EXT, STEM_NAMES, demoStemKey, stemKey } from "@stem-player-web/core";
+import { STEM_CONTENT_TYPE, STEM_EXT, STEM_NAMES, demoStemKey, stemKey } from "@stem-player-web/core";
 
 export interface Storage {
   // No bucket behind it: uploads are skipped and stems point at the demo song.
@@ -11,8 +11,13 @@ export interface Storage {
   /** A PUT URL that only accepts exactly `size` bytes of `contentType`, or null when there is nowhere to upload. */
   uploadUrl(key: string, size: number, contentType: string, expiresIn: number): string | null;
   downloadUrl(key: string, expiresIn: number): string;
-  /** The object's size in bytes, or null when it doesn't exist. */
-  size(key: string, signal?: AbortSignal): Promise<number | null>;
+  /** The object's size in bytes and its type, or null when it doesn't exist. */
+  head(key: string, signal?: AbortSignal): Promise<ObjectInfo | null>;
+}
+
+export interface ObjectInfo {
+  size: number;
+  contentType: string;
 }
 
 export class StorageError extends Error {}
@@ -96,7 +101,7 @@ export function r2Storage({ accountId, accessKeyId, secretAccessKey, bucket, fet
     uploadUrl: (key, size, contentType, expiresIn) =>
       sign("PUT", key, expiresIn, { "content-length": String(size), "content-type": contentType }),
     downloadUrl: (key, expiresIn) => sign("GET", key, expiresIn),
-    async size(key, signal) {
+    async head(key, signal) {
       let res: Response;
       try {
         res = await fetch(sign("HEAD", key, HEAD_URL_TTL_SECONDS), { method: "HEAD", signal });
@@ -106,8 +111,8 @@ export function r2Storage({ accountId, accessKeyId, secretAccessKey, bucket, fet
       if (res.status === 404) return null;
       if (!res.ok) throw new StorageError(`R2 answered ${res.status} to HEAD ${key}`);
       const length = Number(res.headers.get("content-length"));
-      if (!Number.isFinite(length)) throw new StorageError(`R2 sent no size for ${key}`);
-      return length;
+      if (!res.headers.has("content-length") || !Number.isFinite(length)) throw new StorageError(`R2 sent no size for ${key}`);
+      return { size: length, contentType: res.headers.get("content-type") ?? "" };
     },
   };
 }
@@ -129,8 +134,8 @@ export function mockStorage(demoBaseUrl = ""): Storage {
       const stem = STEM_NAMES.find((name) => key.endsWith(`/${name}.${STEM_EXT}`));
       return stem ? `${base}${demoStemKey(stem)}` : `${base}${key}`;
     },
-    async size(key) {
-      return STEM_NAMES.some((name) => key === stemKey(DEMO_HASH, name)) ? 1 : null;
+    async head(key) {
+      return STEM_NAMES.some((name) => key === stemKey(DEMO_HASH, name)) ? { size: 1, contentType: STEM_CONTENT_TYPE } : null;
     },
   };
 }

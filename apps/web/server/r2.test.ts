@@ -42,8 +42,8 @@ describe("r2Storage", () => {
   });
 
   test("reads an object's size with a signed HEAD", async () => {
-    const fetch = vi.fn(async () => new Response(null, { status: 200, headers: { "Content-Length": "4321" } }));
-    await expect(r2Storage({ ...CONFIG, fetch }).size("uploads/job")).resolves.toBe(4321);
+    const fetch = vi.fn(async () => new Response(null, { status: 200, headers: { "Content-Length": "4321", "Content-Type": "audio/mpeg" } }));
+    await expect(r2Storage({ ...CONFIG, fetch }).head("uploads/job")).resolves.toEqual({ size: 4321, contentType: "audio/mpeg" });
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(init.method).toBe("HEAD");
     expect(url).toContain("/stems-bucket/uploads/job?");
@@ -52,16 +52,16 @@ describe("r2Storage", () => {
 
   test("a missing object has no size", async () => {
     const fetch = vi.fn(async () => new Response(null, { status: 404 }));
-    await expect(r2Storage({ ...CONFIG, fetch }).size("uploads/job")).resolves.toBeNull();
+    await expect(r2Storage({ ...CONFIG, fetch }).head("uploads/job")).resolves.toBeNull();
   });
 
   test("an R2 error or outage throws rather than reading as missing", async () => {
     const failing = vi.fn(async () => new Response(null, { status: 500 }));
-    await expect(r2Storage({ ...CONFIG, fetch: failing }).size("uploads/job")).rejects.toThrow(StorageError);
+    await expect(r2Storage({ ...CONFIG, fetch: failing }).head("uploads/job")).rejects.toThrow(StorageError);
     const down = vi.fn(async () => {
       throw new TypeError("fetch failed");
     });
-    await expect(r2Storage({ ...CONFIG, fetch: down }).size("uploads/job")).rejects.toThrow(StorageError);
+    await expect(r2Storage({ ...CONFIG, fetch: down }).head("uploads/job")).rejects.toThrow(StorageError);
   });
 });
 
@@ -70,8 +70,8 @@ describe("mockStorage", () => {
     const storage = mockStorage("/demo-base");
     expect(storage.uploadUrl("uploads/job", 1, "audio/mpeg", 300)).toBeNull();
     expect(storage.downloadUrl(stemKey("0".repeat(32), "drums"), 600)).toBe("/demo-base/demo/drums.m4a");
-    await expect(storage.size(stemKey(DEMO_HASH, "vocals"))).resolves.toBe(1);
-    await expect(storage.size(stemKey("0".repeat(32), "vocals"))).resolves.toBeNull();
+    await expect(storage.head(stemKey(DEMO_HASH, "vocals"))).resolves.toMatchObject({ size: 1 });
+    await expect(storage.head(stemKey("0".repeat(32), "vocals"))).resolves.toBeNull();
   });
 });
 

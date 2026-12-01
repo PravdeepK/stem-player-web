@@ -65,6 +65,9 @@ export function memoryRedis(now: () => number = Date.now): Redis {
   }
 
   return {
+    async command(command) {
+      return run(command);
+    },
     async transaction(commands) {
       return commands.map(run);
     },

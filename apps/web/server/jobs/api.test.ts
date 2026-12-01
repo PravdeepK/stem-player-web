@@ -14,7 +14,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { CreateJobResponse, JobResponse } from "../../lib/stemApi/jobs";
 import { utcDay, type Redis } from "../limits";
 import { mockSeparator, type Separator } from "../modal";
-import { mockStorage, type Storage } from "../r2";
+import { mockStorage, type ObjectInfo, type Storage } from "../r2";
 import { createJobsApi, jobsPath, pendingUploadKey, type JobsOptions, type JobsRequest } from "./api";
 import { memoryRedis } from "./memoryRedis";
 
@@ -24,13 +24,18 @@ const SONG = { size: 5_000_000, contentType: "audio/mpeg", model: "htdemucs" };
 const quiet = { log() {}, warn() {}, error() {} };
 
 // A bucket that holds whatever the test puts in it and signs nothing for real.
-function fakeStorage(objects: Record<string, number> = {}): Storage & { objects: Record<string, number> } {
+// A bare number is an object of that size uploaded as audio/mpeg.
+type FakeObject = number | ObjectInfo;
+function fakeStorage(objects: Record<string, FakeObject> = {}): Storage & { objects: Record<string, FakeObject> } {
   return {
     mock: false,
     objects,
     uploadUrl: (key, size, contentType) => `https://bucket.test/${key}?put&size=${size}&type=${encodeURIComponent(contentType)}`,
     downloadUrl: (key) => `https://bucket.test/${key}?get`,
-    size: async (key) => objects[key] ?? null,
+    head: async (key) => {
+      const found = objects[key];
+      return found === undefined ? null : typeof found === "number" ? { size: found, contentType: "audio/mpeg" } : found;
+    },
   };
 }
 
@@ -109,13 +114,25 @@ describe("kill switch", () => {
   });
 
   test("reads as paused when Redis is down", async () => {
-    const down: Redis = { transaction: async () => Promise.reject(new Error("unreachable")) };
+    const fail = async () => Promise.reject(new Error("unreachable"));
+    const down: Redis = { command: fail, transaction: fail };
     const res = await api({ redis: down })(post(SONG));
+    expect(res.status).toBe(503);
     expect(JSON.parse(res.body).error).toBe("paused");
   });
 });
 
 describe("configuration", () => {
+  test("refuses to run without Redis", async () => {
+    const res = await api({ redis: null })(call("GET", ["3b241101-e2bb-4255-8caf-4136c566a962"]));
+    expect(res.status).toBe(500);
+    expect(JSON.parse(res.body).error).toBe("not_configured");
+  });
+
+  test("refuses to run when production has no usable worker settings", async () => {
+    expect((await api({ separator: null })(post(SONG))).status).toBe(500);
+  });
+
   test("refuses to run without the Turnstile secret", async () => {
     const res = await api({ env: { VERCEL_ENV: "production" } })(post(SONG));
     expect(res.status).toBe(500);
@@ -162,8 +179,15 @@ describe("POST /api/jobs", () => {
     const res = await createJob(api());
     expect(res.jobId).toMatch(JOB_ID_PATTERN);
     expect(res.uploadUrl).toBe(`https://bucket.test/uploads/${res.jobId}?put&size=5000000&type=audio%2Fmpeg`);
+    expect(res.contentType).toBe("audio/mpeg");
     const job = JSON.parse((await redisGet(jobKey(res.jobId)))!) as JobStatus;
     expect(job).toMatchObject({ state: "running", stage: "uploading", progress: 0, hash: null });
+  });
+
+  test("normalises the declared type and signs that one", async () => {
+    const res = await createJob(api(), { ...SONG, contentType: "Audio/X-WAV; codecs=1" });
+    expect(res.contentType).toBe("audio/x-wav");
+    expect(res.uploadUrl).toContain("type=audio%2Fx-wav");
   });
 
   test("a job record expires after a day", async () => {
@@ -246,6 +270,16 @@ describe("POST /api/jobs/:id/start", () => {
     expect(separator.calls).toHaveLength(0);
   });
 
+  test("refuses an upload whose type isn't the declared one", async () => {
+    const storage = fakeStorage();
+    const separator = workerStub({ ok: true, hash: WORKER_HASH, cached: false });
+    const handle = api({ storage, separator });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = { size: SONG.size, contentType: "text/html" };
+    expect((await handle(call("POST", [jobId, "start"]))).status).toBe(400);
+    expect(separator.calls).toHaveLength(0);
+  });
+
   test("finishes straight away when the worker already has the stems", async () => {
     const storage = fakeStorage();
     const stems = Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(WORKER_HASH, name)])) as Record<(typeof STEM_NAMES)[number], string>;
@@ -303,6 +337,13 @@ describe("GET /api/jobs/:id", () => {
     const job = { jobId, state: "done", stage: "separating", progress: 1, hash: HASH, stems, createdAt: clock, updatedAt: clock };
     await redis.transaction([["SET", jobKey(jobId), JSON.stringify(job)]]);
     expect((await api()(call("GET", [jobId]))).status).toBe(502);
+  });
+
+  test("a bad id never reaches Redis", async () => {
+    const touched = vi.fn(async () => Promise.reject(new Error("should not be called")));
+    const res = await api({ redis: { command: touched, transaction: touched } })(call("GET", ["job:../x"]));
+    expect(res.status).toBe(404);
+    expect(touched).not.toHaveBeenCalled();
   });
 
   test("turns away bad ids, unknown jobs and the wrong method", async () => {
