@@ -415,9 +415,20 @@ export function createJobsApi({
       // or 400 means the API and worker disagree (the token, or the request's
       // shape), which no retry fixes, so it's internal whatever the body says.
       const status = err instanceof SeparatorError ? err.status : null;
+      // 409: the worker has already finished this job and its record says
+      // how. That record stands, so it's read back rather than written.
+      if (status === 409) {
+        try {
+          const current = parseJob(await db.command(["GET", jobKey(jobId)], signal));
+          return current ? jobReply(current) : error(404, "not_found");
+        } catch (e) {
+          log.error("[jobs] couldn't read a finished job back:", reason(e));
+          return error(503, "unavailable");
+        }
+      }
       const code = err instanceof SeparatorError && status !== 401 && status !== 400 ? err.code : "internal";
       log.error(`[jobs] separator${status ? ` answered ${status}` : ""}:`, reason(err));
-      await writeJob(db, { ...queued, state: "failed", code, updatedAt: now() }, signal).catch((e) =>
+      await settle(db, { ...queued, state: "failed", code, updatedAt: now() }, signal).catch((e) =>
         log.error("[jobs] couldn't mark the job failed:", reason(e)),
       );
       // The worker answers 503 when its own kill switch is on.
@@ -433,13 +444,27 @@ export function createJobsApi({
       : { ...queued, state: "failed", code: reply.code, updatedAt: now() };
     if (reply.ok) log.log(`[jobs] ${jobId} matched cached stems`);
     else log.warn(`[jobs] worker refused ${jobId}: ${reply.code} ${reply.message}`);
+    let standing: JobStatus | null;
     try {
-      if (!(await writeJob(db, settled, signal))) return error(404, "not_found");
+      standing = await settle(db, settled, signal);
     } catch (err) {
       log.error("[jobs] couldn't save the worker's answer:", reason(err));
       return error(503, "unavailable");
     }
-    return jobReply(settled);
+    return standing ? jobReply(standing) : error(404, "not_found");
+  }
+
+  /**
+   * Writes a done or failed record, unless the job has already finished. The
+   * worker writes its own outcome, and a finished record is never rewritten,
+   * so the one already there wins. Returns the record that stands, or null
+   * when there's no record at all.
+   */
+  async function settle(db: Redis, job: JobStatus, signal: AbortSignal): Promise<JobStatus | null> {
+    const current = parseJob(await db.command(["GET", jobKey(job.jobId)], signal));
+    if (!current) return null;
+    if (current.state !== "running") return current;
+    return (await writeJob(db, job, signal)) ? job : null;
   }
 
   async function status(jobId: string): Promise<JobsResponse> {

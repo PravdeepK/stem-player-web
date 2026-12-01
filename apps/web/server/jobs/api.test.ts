@@ -9,6 +9,7 @@ import {
   type JobStatus,
   type SeparateRequest,
   type SeparateResponse,
+  type StemMap,
 } from "@stem-player-web/core";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { CreateJobResponse, JobResponse } from "../../lib/stemApi/jobs";
@@ -376,6 +377,53 @@ describe("POST /api/jobs/:id/start", () => {
     expect(res.status).toBe(200);
     expect((JSON.parse(res.body) as JobResponse).job).toMatchObject({ state: "running", stage: "queued" });
     expect(JSON.parse((await redisGet(jobKey(jobId)))!).state).toBe("running");
+  });
+
+  // A worker that writes the job's record itself, then answers.
+  async function startAgainstWorker(write: (job: JobStatus) => JobStatus | null, status: number, body: object) {
+    const storage = fakeStorage();
+    let jobId = "";
+    const workerFetch = vi.fn(async () => {
+      const current = JSON.parse((await redisGet(jobKey(jobId)))!) as JobStatus;
+      const written = write(current);
+      if (written) await redis.command(["SET", jobKey(jobId), JSON.stringify(written), "XX", "KEEPTTL"]);
+      return Response.json(body, { status });
+    });
+    const handle = api({ storage, separator: modalSeparator({ url: "https://worker.test", token: "t", proxyKey: "wk-1", proxySecret: "ws-1", fetch: workerFetch }) });
+    ({ jobId } = await createJob(handle));
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    const res = await handle(call("POST", [jobId, "start"]));
+    return { res, record: JSON.parse((await redisGet(jobKey(jobId)))!) as JobStatus };
+  }
+
+  const finished = (job: JobStatus): JobStatus => ({
+    ...job,
+    state: "done",
+    stage: "separating",
+    progress: 1,
+    hash: WORKER_HASH,
+    stems: Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(WORKER_HASH, name)])) as StemMap<string>,
+    updatedAt: job.updatedAt + 1,
+  });
+
+  test("a 409 returns the finished record as it stands", async () => {
+    const { res, record } = await startAgainstWorker(finished, 409, { ok: false, code: "internal", message: "job already finished" });
+    expect(res.status).toBe(200);
+    expect((JSON.parse(res.body) as JobResponse).job).toEqual(record);
+    expect(record.state).toBe("done");
+  });
+
+  test("a 404 from the worker fails the job as internal", async () => {
+    const { res, record } = await startAgainstWorker(() => null, 404, { ok: false, code: "internal", message: "no job record" });
+    expect(res.status).toBe(502);
+    expect(record).toMatchObject({ state: "failed", code: "internal" });
+  });
+
+  test("never rewrites a record the worker has already finished", async () => {
+    const { record } = await startAgainstWorker(finished, 500, { ok: false, code: "write", message: "R2 is down" });
+    expect(record.state).toBe("done");
+    const refused = await startAgainstWorker(finished, 200, { ok: false, code: "decode", message: "not audio" });
+    expect(refused.record.state).toBe("done");
   });
 
   test("never brings back a job record that expired mid-start", async () => {
