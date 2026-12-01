@@ -134,6 +134,8 @@ function useTurnstile(container: RefObject<HTMLDivElement | null>, onChallenge: 
 export interface Separation {
   file: File | null;
   busy: boolean;
+  // The cache lookup for the chosen song hasn't finished.
+  checking: boolean;
   stage: Stage | null;
   progress: number;
   error: string;
@@ -162,7 +164,10 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMe
   const [error, setError] = useState("");
   const [stageStart, setStageStart] = useState(0);
   const [now, setNow] = useState(0);
-  // busy only changes on the next render, and a quick double tap lands before it.
+  // The cache lookup for a newly chosen song is still running.
+  const [checking, setChecking] = useState(false);
+  // Set while a job or a cache lookup runs. busy and checking only change on
+  // the next render, and a quick double tap lands before it.
   const running = useRef(false);
   const widgetRef = useRef<HTMLDivElement>(null);
   const { getToken, challenge } = useTurnstile(widgetRef, showMenu);
@@ -188,13 +193,19 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMe
     };
   }, []);
 
+  // The cache lookup hashes the whole song, which takes seconds for a big one.
+  // Separate waits for it, so a cached song is never sent off as well.
   const choose = useCallback(async () => {
     if (running.current) return;
     const picked = await stemApi.pickFile();
-    if (!picked) return;
+    if (!picked || running.current) return;
+    running.current = true;
+    setChecking(true);
     setFile(picked);
     setError("");
     const cached = await stemApi.findCached(picked, MODEL);
+    running.current = false;
+    setChecking(false);
     if (cached) await open(cached);
   }, [open]);
 
@@ -228,7 +239,7 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMe
   let activity = "";
   if (busy) activity = `${stage === "separating" && file ? `Separating “${file.name}”…` : STAGE_LABELS[stage ?? "ready"]} ${pct}%`;
 
-  return { file, busy, stage, progress, error, elapsedSec, activity, widgetRef, challenge, choose, start };
+  return { file, busy, checking, stage, progress, error, elapsedSec, activity, widgetRef, challenge, choose, start };
 }
 
 // --- the panel ---------------------------------------------------------------
@@ -240,7 +251,7 @@ export interface SeparatePanelProps {
 }
 
 export default function SeparatePanel({ separation, disabled }: SeparatePanelProps) {
-  const { file, busy, stage, progress, error, elapsedSec, widgetRef, challenge, choose, start } = separation;
+  const { file, busy, checking, stage, progress, error, elapsedSec, widgetRef, challenge, choose, start } = separation;
   const pct = Math.round(progress * 100);
 
   return (
@@ -251,7 +262,7 @@ export default function SeparatePanel({ separation, disabled }: SeparatePanelPro
           <span className="row-value" title={file?.name ?? ""}>
             {file ? file.name : <span className="dim">None</span>}
           </span>
-          <button className="choose" onClick={choose} disabled={busy || disabled}>
+          <button className="choose" onClick={choose} disabled={busy || checking || disabled}>
             Choose…
           </button>
         </div>
@@ -269,7 +280,7 @@ export default function SeparatePanel({ separation, disabled }: SeparatePanelPro
           <p className="footnote">{timing(elapsedSec, progress)}</p>
         </div>
       ) : (
-        <button className="primary go" onClick={start} disabled={!file || disabled}>
+        <button className="primary go" onClick={start} disabled={!file || checking || disabled}>
           Separate
         </button>
       )}
