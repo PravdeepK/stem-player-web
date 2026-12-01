@@ -34,6 +34,9 @@ declare global {
 
 export const TURNSTILE_SCRIPT_URL = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
 
+// The same wait the feedback form gives the relay.
+const LOAD_TIMEOUT_MS = 15_000;
+
 let loading: Promise<Turnstile> | null = null;
 
 export function loadTurnstile(): Promise<Turnstile> {
@@ -45,11 +48,19 @@ export function loadTurnstile(): Promise<Turnstile> {
     // A failed load can be tried again on the next submit or separation,
     // including one a blocker answered with an empty script.
     const fail = (reason: string) => {
+      clearTimeout(timer);
       loading = null;
       script.remove();
       reject(new Error(reason));
     };
-    script.onload = () => (window.turnstile ? resolve(window.turnstile) : fail("the script loaded without window.turnstile"));
+    // A request that stalls without erroring would otherwise hold a separation
+    // on "Getting ready…", with the rest of the menu disabled, until a reload.
+    const timer = setTimeout(() => fail("the script took too long to load"), LOAD_TIMEOUT_MS);
+    script.onload = () => {
+      clearTimeout(timer);
+      if (window.turnstile) resolve(window.turnstile);
+      else fail("the script loaded without window.turnstile");
+    };
     script.onerror = () => fail("the script didn't load");
     document.head.append(script);
   });

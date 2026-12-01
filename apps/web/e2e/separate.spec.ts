@@ -87,6 +87,19 @@ test("a file that isn't audio is turned down before the bot check", async ({ pag
   expect(turnstile.count).toBe(0);
 });
 
+test("a bot check that never loads gives up and frees the menu", async ({ page }) => {
+  await page.clock.install();
+  // Never answered, like a request a network has stalled.
+  await page.route(TURNSTILE_SCRIPT, () => {});
+  await chooseSong(page);
+  await page.getByRole("button", { name: "Separate" }).click();
+  await expect(page.getByRole("status")).toContainText("Getting ready…");
+  await page.clock.fastForward(16_000);
+  await expect(page.locator(".err")).toHaveText("The bot check didn't load. A content blocker might be stopping it.");
+  await expect(page.getByRole("button", { name: "Choose…" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Separate" })).toBeEnabled();
+});
+
 test.describe("with Turnstile", () => {
 
   test("a song goes through every stage and opens under Recent", async ({ page }) => {
