@@ -2,7 +2,7 @@ import type { CacheEntry, ModelId, Stage } from "@stem-player-web/core";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { stemApi } from "../lib/stemApi";
 import { TURNSTILE_ACTION } from "../lib/stemApi/jobs";
-import { checkSong } from "../lib/stemApi/separate";
+import { checkFile } from "../lib/stemApi/separate";
 import { loadTurnstile, type Turnstile } from "../lib/turnstile";
 
 // Pick a song, then make its stems on the server: the desktop's Song row and
@@ -25,6 +25,15 @@ const STAGE_LABELS: Record<Stage | "ready", string> = {
 const NOT_CONFIGURED = "Making stems isn't set up on this deploy.";
 const BOT_CHECK_FAILED = "The bot check didn't pass. Try again.";
 const BOT_CHECK_UNAVAILABLE = "The bot check didn't load. A content blocker might be stopping it.";
+
+/**
+ * Why a separation can't start, from what's known before the bot check, or
+ * null. A wrong file is named before a missing site key, since picking another
+ * file is something the visitor can do about it.
+ */
+export function startProblem(file: Pick<File, "name" | "type" | "size">, siteKey: string | undefined): string | null {
+  return checkFile(file) ?? (siteKey ? null : NOT_CONFIGURED);
+}
 
 export function fmtDur(s: number) {
   s = Math.max(0, Math.round(s));
@@ -179,8 +188,8 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, onFail
     setNow(Date.now());
 
     // The checks that need nothing from the server go first, so a wrong file
-    // doesn't spend a bot check. separate() makes them again, with the length.
-    const problem = checkSong(file, null);
+    // doesn't spend a bot check. separate() checks the file again.
+    const problem = startProblem(file, SITE_KEY);
     const token: TokenResult = problem ? { ok: false, message: problem } : await getToken();
     const res = token.ok ? await stemApi.separate(file, MODEL, token.token) : token;
     running.current = false;
