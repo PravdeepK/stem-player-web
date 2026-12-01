@@ -126,6 +126,7 @@ def test_storage():
     assert contract.JOB_TTL_SECONDS == ts_number("JOB_TTL_SECONDS")
     assert contract.upload_key(JOB_ID) == ts_key("uploadKey", jobId=JOB_ID)
     assert contract.job_key(JOB_ID) == ts_key("jobKey", jobId=JOB_ID)
+    assert contract.SEPARATION_PAUSED_KEY == ts_strings(ts_const("SEPARATION_PAUSED_KEY"))[0]
     for stem in contract.STEM_NAMES:
         assert contract.stem_key(HASH, stem) == ts_key("stemKey", hash=HASH, stem=stem)
 

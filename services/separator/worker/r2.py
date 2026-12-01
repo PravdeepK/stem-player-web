@@ -96,3 +96,6 @@ class Bucket:
     def put_stem(self, key, path):
         with open(path, "rb") as body:
             self.client.put_object(Bucket=self.name, Key=key, Body=body, ContentType=STEM_CONTENT_TYPE)
+
+    def delete(self, key):
+        self.client.delete_object(Bucket=self.name, Key=key)

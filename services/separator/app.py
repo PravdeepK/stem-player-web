@@ -99,6 +99,7 @@ def separate_song(job_id: str, song_hash: str):
     memory=1024,
     max_containers=2,
     timeout=60,
+    retries=0,
     scaledown_window=60,
 )
 @modal.fastapi_endpoint(method="POST")

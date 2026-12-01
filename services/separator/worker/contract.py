@@ -23,6 +23,8 @@ JOB_TTL_SECONDS = 24 * 60 * 60
 MAX_SONG_SECONDS = 600
 MAX_UPLOAD_BYTES = 100_000_000
 
+SEPARATION_PAUSED_KEY = "separation:paused"
+
 
 def upload_key(job_id):
     return f"uploads/{job_id}"

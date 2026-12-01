@@ -36,6 +36,7 @@ def test_gpu_limits():
     assert gpu["timeout"] == "GPU_TIMEOUT"
     assert constant("GPU_TIMEOUT") == 300
     assert gpu["image"] == "gpu_image"
+    assert "min_containers" not in gpu and "buffer_containers" not in gpu
 
 
 def test_worker_gives_up_before_modal_does():
@@ -47,6 +48,8 @@ def test_endpoint_runs_without_a_gpu():
     assert "gpu" not in endpoint
     assert endpoint["image"] == "cpu_image"
     assert int(endpoint["timeout"]) <= 60
+    assert endpoint["retries"] == "0"
+    assert int(endpoint["max_containers"]) <= 2
 
 
 def test_both_need_the_secret():

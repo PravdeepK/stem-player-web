@@ -62,6 +62,24 @@ def parse_request(body):
     return job_id, None
 
 
+def is_paused(jobs):
+    """True while the kill switch is on, and whenever Redis can't say."""
+    try:
+        return jobs.paused()
+    except Exception:
+        traceback.print_exc()
+        return True
+
+
+def discard_upload(bucket, job_id):
+    """Deletes the song once nothing needs it. The bucket's 24 h lifecycle
+    rule removes it anyway, so a failure here is only logged."""
+    try:
+        bucket.delete(upload_key(job_id))
+    except Exception:
+        traceback.print_exc()
+
+
 def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir, run=subprocess.run):
     """The endpoint: (HTTP status, SeparateResponse)."""
     if not check_token(authorization, secret):
@@ -77,16 +95,29 @@ def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir
 
         stems = bucket.cached_stems(song_hash)
         if stems:
+            discard_upload(bucket, job_id)
             jobs.done(job_id, song_hash, stems)
             return 200, cached_response(song_hash, stems)
 
         # Checked here as well as on the GPU, so a song that's too long never
         # starts a GPU container.
         audio.check_song(song_path, run=run)
+
+        # The API checks the kill switch too; this second check covers a job
+        # that was already on its way when the switch went on.
+        if is_paused(jobs):
+            discard_upload(bucket, job_id)
+            try:
+                jobs.failed(job_id, "internal")
+            except Exception:
+                traceback.print_exc()
+            return 503, error_response("internal", "separation is paused")
+
         jobs.running(job_id, stage="queued", progress=0)
         spawn(job_id, song_hash)
         return 200, started_response(song_hash)
     except SeparationError as exc:
+        discard_upload(bucket, job_id)
         jobs.failed(job_id, exc.code)
         return 200, error_response(exc.code, exc.message)
     except Exception:
@@ -226,4 +257,6 @@ def run_separation(job_id, expected_hash, *, bucket, jobs, workdir, deadline, de
         traceback.print_exc()
         jobs.failed(job_id, "internal")
         raise
+    finally:
+        discard_upload(bucket, job_id)
 

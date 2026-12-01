@@ -8,7 +8,7 @@ of coming back without a TTL.
 import json
 import urllib.request
 
-from .contract import job_key, job_status, now_ms
+from .contract import SEPARATION_PAUSED_KEY, job_key, job_status, now_ms
 
 
 def post_json(url, token, payload, timeout=10):
@@ -38,6 +38,9 @@ class JobStore:
         if "error" in reply:
             raise RedisError(reply["error"])
         return reply.get("result")
+
+    def paused(self):
+        return self.command("EXISTS", SEPARATION_PAUSED_KEY) == 1
 
     def read(self, job_id):
         raw = self.command("GET", job_key(job_id))

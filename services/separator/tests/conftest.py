@@ -24,6 +24,7 @@ class FakeBucket(Bucket):
         self.heads = []
         self.puts = []
         self.fail_puts = False
+        self.deleted = []
 
     def download(self, key, path):
         if key not in self.objects:
@@ -35,6 +36,10 @@ class FakeBucket(Bucket):
         self.heads.append(key)
         return key in self.objects
 
+    def delete(self, key):
+        self.objects.pop(key, None)
+        self.deleted.append(key)
+
     def put_stem(self, key, path):
         if self.fail_puts:
             raise OSError("R2 said no")
@@ -44,7 +49,7 @@ class FakeBucket(Bucket):
 
 
 class FakeRedis:
-    """Enough of Upstash's REST API for GET and SET ... XX KEEPTTL."""
+    """Enough of Upstash's REST API for GET, EXISTS and SET ... XX KEEPTTL."""
 
     def __init__(self):
         self.data = {}
@@ -54,6 +59,8 @@ class FakeRedis:
     def send(self, url, token, command):
         self.calls.append(command)
         op, key, *rest = command
+        if op == "EXISTS":
+            return {"result": int(key in self.data)}
         if op == "GET":
             return {"result": self.data.get(key)}
         if op == "SET":

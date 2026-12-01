@@ -141,6 +141,7 @@ def test_cache_hit_never_starts_the_gpu(jobs, redis, tmp_path):
     assert tools.calls == []
     stored = record(redis)
     assert stored["state"] == "done" and stored["hash"] == HASH and stored["stems"] == keys
+    assert bucket.deleted == [upload_key(JOB_ID)]
 
 
 def test_hash_is_the_workers_own(jobs, redis, tmp_path):
@@ -160,6 +161,37 @@ def test_miss_spawns_the_gpu(jobs, redis, tmp_path):
     assert spawned == [(JOB_ID, HASH)]
     stored = record(redis)
     assert stored["state"] == "running" and stored["stage"] == "queued" and stored["hash"] == HASH
+    # The GPU function still needs the upload.
+    assert bucket.deleted == []
+
+
+def test_kill_switch_stops_the_gpu(jobs, redis, tmp_path):
+    redis.data["separation:paused"] = "0"
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    status, response, spawned = call(bucket, jobs, tmp_path)
+    assert status == 503 and response["ok"] is False
+    assert spawned == []
+    assert record(redis)["state"] == "failed"
+
+
+def test_kill_switch_fails_closed_when_redis_is_down(jobs, redis, tmp_path):
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+
+    class FlakyJobs(type(jobs)):
+        def paused(self):
+            raise ConnectionError("upstash is down")
+
+    flaky = FlakyJobs(jobs.url, jobs.token, send=redis.send, clock=jobs.clock)
+    status, _response, spawned = call(bucket, flaky, tmp_path)
+    assert status == 503 and spawned == []
+
+
+def test_kill_switch_still_serves_the_cache(jobs, redis, tmp_path):
+    redis.data["separation:paused"] = "1"
+    keys = stem_keys(HASH)
+    bucket = FakeBucket({upload_key(JOB_ID): SONG, **{key: b"aac" for key in keys.values()}})
+    status, response, _spawned = call(bucket, jobs, tmp_path)
+    assert status == 200 and response["cached"] is True
 
 
 def test_too_long_is_refused_before_the_gpu(jobs, redis, tmp_path):
@@ -296,6 +328,7 @@ def test_gpu_writes_four_aac_stems_and_finishes(jobs, redis, tmp_path):
 
     assert keys == stem_keys(HASH)
     assert bucket.puts == list(stem_keys(HASH).values())
+    assert bucket.deleted == [upload_key(JOB_ID)]
     stored = record(redis)
     assert stored["state"] == "done" and stored["stems"] == keys and stored["progress"] == 1
     stages = [json.loads(c[2])["stage"] for c in redis.calls if c[0] == "SET"]
@@ -339,6 +372,8 @@ def test_gpu_error_mapping(jobs, redis, tmp_path, tools, separate, fail_puts, co
     assert separate_song(bucket, jobs, tmp_path, tools=tools, separate=separate) is None
     stored = record(redis)
     assert stored["state"] == "failed" and stored["code"] == code
+    assert bucket.deleted == [upload_key(JOB_ID)]
+    assert not [key for key in bucket.objects if not key.startswith(f"stems/{HASH}/")]
 
 
 def test_gpu_too_long_never_reaches_the_model(jobs, redis, tmp_path):
