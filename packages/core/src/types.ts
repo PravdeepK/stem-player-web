@@ -175,3 +175,57 @@ export const DAILY_COUNTER_TTL_SECONDS = 48 * 60 * 60;
 
 // Any value pauses separation; deleting the key resumes it.
 export const SEPARATION_PAUSED_KEY = "separation:paused";
+
+// --- limits ----------------------------------------------------------------
+// The browser checks these before it uploads anything, the API checks them
+// again before it signs an upload or starts a job, and the worker checks the
+// length a third time before it loads the model. The monthly cost sums assume
+// these exact values, so changing one changes the worst-case bill too.
+
+// Decimal MB, like the memory budget. A 10-minute CD-quality WAV is about
+// 106 MB, so the longest WAVs have to come in as FLAC or mp3.
+export const MAX_UPLOAD_BYTES = 100_000_000;
+// Ten minutes, for the GPU's sake. GPU time grows with song length, and the
+// 5-minute job timeout has to cover the longest song plus a cold start: a job
+// that hits it is paid for and returns nothing. It also caps the cost of one
+// job, which the 50-a-day limit multiplies. Phones aren't the reason, since
+// the touch memory budget plays songs up to about 15 minutes in mono.
+export const MAX_SONG_SECONDS = 600;
+// How long a signed upload URL stays valid. Five minutes is enough to start a
+// 100 MB upload, and a leaked URL is useless soon after.
+export const UPLOAD_URL_TTL_SECONDS = 300;
+
+export const UPLOAD_EXTENSIONS = ["mp3", "wav", "flac", "m4a", "mp4"] as const;
+export type UploadExtension = (typeof UPLOAD_EXTENSIONS)[number];
+
+// What File.type can say for those extensions. Chrome and Firefox map most
+// extensions from built-in tables, but Firefox asks the operating system first
+// for .wav and .flac, and Safari always asks it, so the same file can arrive
+// under different names. Lowercase, so compare against a lowercased type.
+// An empty File.type isn't in here: the browser should fall back to a type
+// from this list that matches the extension.
+export const UPLOAD_CONTENT_TYPES = [
+  // The registered mp3 type, and what Chrome and Firefox report.
+  "audio/mpeg",
+  // Chrome's table and WebKit's both carry it as a second mp3 name, and some
+  // Windows setups register .mp3 under it.
+  "audio/mp3",
+  // Chrome's WAV type, and the one Windows registers.
+  "audio/wav",
+  // Firefox's own WAV type when the system has none, and Linux's usual name.
+  "audio/x-wav",
+  // The registered WAV type, which Apple's type registry reports.
+  "audio/vnd.wave",
+  // The registered FLAC type, used by Chrome and by Firefox's fallback.
+  "audio/flac",
+  // The older FLAC name, still what some systems register, and Firefox and
+  // Safari pass the system's answer through.
+  "audio/x-flac",
+  // Chrome's and Safari's type for .m4a.
+  "audio/x-m4a",
+  // The registered type for audio-only MP4, and Firefox's type for .m4a.
+  "audio/mp4",
+  // Every browser's type for .mp4, even when the file only holds audio.
+  "video/mp4",
+] as const;
+export type UploadContentType = (typeof UPLOAD_CONTENT_TYPES)[number];

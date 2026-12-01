@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {
+      "id": "delete-uploads-after-1-day",
+      "enabled": true,
+      "conditions": { "prefix": "uploads/" },
+      "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 86400 } }
+    },
+    {
+      "id": "delete-stems-after-1-day",
+      "enabled": true,
+      "conditions": { "prefix": "stems/" },
+      "deleteObjectsTransition": { "condition": { "type": "Age", "maxAge": 86400 } }
+    },
+    {
+      "id": "abort-unfinished-multipart-after-1-day",
+      "enabled": true,
+      "conditions": { "prefix": "" },
+      "abortMultipartUploadsTransition": { "condition": { "type": "Age", "maxAge": 86400 } }
+    }
+  ]
+}

@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { HASH_PATTERN, JOB_ID_PATTERN, demoStemKey, feedbackPerIpKey, separationsPerIpKey, stemKey, uploadKey } from "./types";
+import {
+  HASH_PATTERN,
+  JOB_ID_PATTERN,
+  UPLOAD_CONTENT_TYPES,
+  UPLOAD_EXTENSIONS,
+  demoStemKey,
+  feedbackPerIpKey,
+  separationsPerIpKey,
+  stemKey,
+  uploadKey,
+  type UploadExtension,
+} from "./types";
 
 describe("storage keys", () => {
   it("lays out uploads, stems and the demo song", () => {
@@ -24,5 +35,22 @@ describe("storage keys", () => {
   it("only accepts a v4 UUID as a job id", () => {
     expect(JOB_ID_PATTERN.test(crypto.randomUUID())).toBe(true);
     expect(JOB_ID_PATTERN.test("uploads/other")).toBe(false);
+  });
+});
+
+describe("upload types", () => {
+  // What each engine's own table gives File.type for these extensions.
+  const reported: Record<string, Record<UploadExtension, string>> = {
+    chrome: { mp3: "audio/mpeg", wav: "audio/wav", flac: "audio/flac", m4a: "audio/x-m4a", mp4: "video/mp4" },
+    firefox: { mp3: "audio/mpeg", wav: "audio/x-wav", flac: "audio/flac", m4a: "audio/mp4", mp4: "video/mp4" },
+  };
+
+  it.each(Object.entries(reported))("accepts what %s reports for every allowed extension", (_browser, types) => {
+    for (const ext of UPLOAD_EXTENSIONS) expect(UPLOAD_CONTENT_TYPES).toContain(types[ext]);
+  });
+
+  it("lists each type once, in lowercase", () => {
+    expect(new Set(UPLOAD_CONTENT_TYPES).size).toBe(UPLOAD_CONTENT_TYPES.length);
+    for (const type of UPLOAD_CONTENT_TYPES) expect(type).toMatch(/^(audio|video)\/[a-z0-9.+-]+$/);
   });
 });
