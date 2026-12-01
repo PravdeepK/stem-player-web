@@ -28,7 +28,7 @@ import { TURNSTILE_ACTION, TURNSTILE_HEADER, type CreateJobResponse, type JobRes
 import { clientIp, readBody } from "../feedback/relay";
 import { MAX_TOKEN_LENGTH, verifyTurnstile } from "../feedback/turnstile";
 import { isSeparationPaused, SEPARATION_LIMIT, takeDaily, upstashFromEnv, type Redis } from "../limits";
-import { mockJobView, separatorFromEnv, type Separator } from "../modal";
+import { mockJobView, SeparatorError, separatorFromEnv, SeparatorTimeout, type Separator } from "../modal";
 import { storageFromEnv, type ObjectInfo, type Storage } from "../r2";
 import { memoryRedis } from "./memoryRedis";
 
@@ -37,6 +37,15 @@ const MAX_BODY_BYTES = 1024;
 // Vercel stops the function at 10 s. Every outside call shares this deadline,
 // which leaves time to send an error before that.
 const DEADLINE_MS = 8000;
+// The worker gets most of the deadline, leaving time to answer the page.
+const SEPARATOR_TIMEOUT_MS = 7000;
+// When a job counts as dead because nothing has updated its record. A GPU
+// container that dies outright writes nothing, so without this the page would
+// wait on it until the record expired. Queued jobs wait on whatever runs ahead
+// of them on the single GPU, so they get longer. The running cutoff is the
+// worker's 300 s timeout plus a minute for encoding and slack.
+export const STALE_QUEUED_MS = 15 * 60 * 1000;
+export const STALE_RUNNING_MS = 6 * 60 * 1000;
 // Long enough to fetch four stems on a slow phone. Only the start of each
 // download has to fall inside it.
 export const STEM_URL_TTL_SECONDS = 10 * 60;
@@ -170,6 +179,12 @@ function checkCreate(input: unknown): Checked {
   if (!MODEL_IDS.includes(model as ModelId)) return { ok: false, status: 400, code: "unsupported_model" };
   if (hash !== undefined && (typeof hash !== "string" || !HASH_PATTERN.test(hash))) return { ok: false, status: 400, code: "invalid_field", field: "hash" };
   return { ok: true, request: { size, contentType: type, model: model as ModelId, hash: hash as string | undefined } };
+}
+
+/** A running job whose record hasn't moved for longer than its stage allows. Uploading jobs just expire. */
+export function isStale(job: JobStatus, now: number): boolean {
+  if (job.state !== "running" || job.stage === "uploading") return false;
+  return now - job.updatedAt > (job.stage === "queued" ? STALE_QUEUED_MS : STALE_RUNNING_MS);
 }
 
 const reason = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -362,15 +377,25 @@ export function createJobsApi({
 
     let reply: SeparateResponse;
     try {
-      reply = await worker.start({ jobId, uploadKey: uploadKey(jobId), model: pending.model }, signal);
+      const separatorSignal = AbortSignal.any([signal, AbortSignal.timeout(SEPARATOR_TIMEOUT_MS)]);
+      reply = await worker.start({ jobId, uploadKey: uploadKey(jobId), model: pending.model }, separatorSignal);
     } catch (err) {
-      // The worker may or may not have the job. If it does, its own writes
-      // replace this record.
+      if (err instanceof SeparatorTimeout) {
+        // The worker hashes the whole upload before it answers, which can take
+        // longer than this function may run. It writes the job record itself
+        // from here, so the page keeps polling, and the stale-job cutoff
+        // catches a job the worker never picked up.
+        log.warn(`[jobs] separator slow to answer for ${jobId}, leaving it to the worker`);
+        return jobReply(queued);
+      }
+      // Any other error means the worker may not have been able to write the
+      // record. If it did get the job, its own writes replace this one.
       log.error("[jobs] separator:", reason(err));
       await writeJob(db, { ...queued, state: "failed", code: "internal", updatedAt: now() }, signal).catch((e) =>
         log.error("[jobs] couldn't mark the job failed:", reason(e)),
       );
-      return error(502, "separator_error");
+      // The worker answers 503 when its own kill switch is on.
+      return err instanceof SeparatorError && err.status === 503 ? error(503, "paused") : error(502, "separator_error");
     }
     if (reply.ok && !reply.cached) {
       // The worker owns the record from here, so nothing more is written.
@@ -403,7 +428,8 @@ export function createJobsApi({
       return error(503, "unavailable");
     }
     if (!job) return error(404, "not_found");
-    return jobReply(gated.worker.mock ? mockJobView(job, now()) : job);
+    const view = gated.worker.mock ? mockJobView(job, now()) : job;
+    return jobReply(isStale(view, now()) ? { ...view, state: "failed", code: "timeout" } : view);
   }
 
   return async function handle(req: JobsRequest): Promise<JobsResponse> {

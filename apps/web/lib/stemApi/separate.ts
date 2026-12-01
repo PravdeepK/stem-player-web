@@ -26,8 +26,9 @@ import { saveToCache } from "./opfs";
 // The same pace as the desktop's progress lines, and about 30 calls for a
 // typical one-minute job.
 export const POLL_MS = 2000;
-// The worker gives up at five minutes; this leaves room for a queue ahead of it.
-const MAX_WAIT_MS = 15 * 60 * 1000;
+// A backstop. The API reports a job as timed out after 15 minutes queued or 6
+// minutes running without an update, so this only trips if that never comes.
+const MAX_WAIT_MS = 22 * 60 * 1000;
 // A dropped poll on a phone's flaky connection shouldn't lose a job that's
 // still running.
 const MAX_POLL_FAILURES = 3;

@@ -158,7 +158,7 @@ describe("separate", () => {
 
   test("stops waiting on a job that never finishes", async () => {
     const queued = { ok: true as const, job: job({}) };
-    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, queued, Array(500).fill(queued));
+    const { fetch } = server({ ok: true, cached: false, jobId: JOB_ID, uploadUrl: null, contentType: "audio/mpeg" }, queued, Array(700).fill(queued));
     expect(await setup(fetch).api.separate(song(), "htdemucs", "t")).toEqual({ ok: false, message: "Separating took too long." });
   });
 

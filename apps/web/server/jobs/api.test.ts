@@ -13,7 +13,7 @@ import {
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { CreateJobResponse, JobResponse } from "../../lib/stemApi/jobs";
 import { utcDay, type Redis } from "../limits";
-import { mockSeparator, type Separator } from "../modal";
+import { mockSeparator, SeparatorError, SeparatorTimeout, type Separator } from "../modal";
 import { mockStorage, type ObjectInfo, type Storage } from "../r2";
 import { createJobsApi, jobsPath, pendingUploadKey, type JobsOptions, type JobsRequest } from "./api";
 import { memoryRedis } from "./memoryRedis";
@@ -310,8 +310,48 @@ describe("POST /api/jobs/:id/start", () => {
     expect(JSON.parse((await redisGet(jobKey(jobId)))!)).toMatchObject({ state: "failed", code: "internal" });
   });
 
+  test("marks the job failed and says paused when the worker's kill switch is on", async () => {
+    const storage = fakeStorage();
+    const handle = api({ storage, separator: workerStub(new SeparatorError("paused", 503)) });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    const res = await handle(call("POST", [jobId, "start"]));
+    expect(res.status).toBe(503);
+    expect(JSON.parse(res.body).error).toBe("paused");
+    expect(JSON.parse((await redisGet(jobKey(jobId)))!)).toMatchObject({ state: "failed", code: "internal" });
+  });
+
+  test("a worker slow to answer leaves the job running for the page to poll", async () => {
+    const storage = fakeStorage();
+    const handle = api({ storage, separator: workerStub(new SeparatorTimeout("slow")) });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    const res = await handle(call("POST", [jobId, "start"]));
+    expect(res.status).toBe(200);
+    expect((JSON.parse(res.body) as JobResponse).job).toMatchObject({ state: "running", stage: "queued" });
+    expect(JSON.parse((await redisGet(jobKey(jobId)))!).state).toBe("running");
+  });
+
   test("a job that doesn't exist is not found", async () => {
     expect((await api()(call("POST", ["3b241101-e2bb-4255-8caf-4136c566a962", "start"]))).status).toBe(404);
+  });
+});
+
+describe("stale jobs", () => {
+  const jobId = "3b241101-e2bb-4255-8caf-4136c566a962";
+  const record = (stage: string, idleMs: number) => ({ jobId, state: "running", stage, progress: 0.3, hash: null, createdAt: clock - idleMs, updatedAt: clock - idleMs });
+
+  test.each([
+    ["separating", 5 * 60 * 1000, "running"],
+    ["separating", 7 * 60 * 1000, "failed"],
+    ["queued", 10 * 60 * 1000, "running"],
+    ["queued", 16 * 60 * 1000, "failed"],
+    ["uploading", 60 * 60 * 1000, "running"],
+  ])("a %s job idle for %i ms reads as %s", async (stage, idle, state) => {
+    await redis.command(["SET", jobKey(jobId), JSON.stringify(record(stage, idle))]);
+    const body = JSON.parse((await api()(call("GET", [jobId]))).body) as JobResponse;
+    expect(body.job.state).toBe(state);
+    if (state === "failed") expect(body.job).toMatchObject({ code: "timeout" });
   });
 });
 
