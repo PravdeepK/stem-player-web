@@ -2,15 +2,15 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { CacheEntry, FeedbackType } from "@stem-player-web/core";
 import FeedbackDialog from "../components/FeedbackDialog";
 import Mixer, { type MeterStyle } from "../components/Mixer";
+import SeparatePanel, { useSeparation } from "../components/SeparatePanel";
 import { useAudioMixer } from "../hooks/useAudioMixer";
 import { DEMO_CREDIT, NOT_AFFILIATED, SITE_DESCRIPTION, SITE_NAME } from "../lib/site";
 import { stemApi } from "../lib/stemApi";
 
 // The device is the whole screen; loading and the waveforms live in a slide-out
 // menu, opened from the hamburger or the device's plain edge button. Every way
-// of getting a song (the demo, a recent one, a picked folder) ends in openSong,
-// so a Separate section would only need to call it too. There isn't one while
-// stemApi.separate() has no server behind it.
+// of getting a song (a separated one, the demo, a recent one, a picked folder)
+// ends in openSong.
 
 // Picked stems have no cache id. Only the demo is ever `demo`.
 type Song = Pick<CacheEntry, "title" | "stems" | "demo"> & { id?: string };
@@ -95,6 +95,9 @@ export default function Home() {
     setRecents(await stemApi.listRecent());
   }
 
+  const clearLoadNote = useCallback(() => setLoadNote(""), []);
+  const separation = useSeparation(openSong, openMenu, clearLoadNote);
+
   async function handlePlayDemo() {
     setLoadNote("");
     const r = await stemApi.openDemo();
@@ -132,14 +135,20 @@ export default function Home() {
     else if (!r.canceled) setExportNote(r.message);
   }
 
-  const busy = mixer.isLoading;
-  const activity = busy ? "Loading stems…" : "";
+  // Nothing else loads while a song is being separated, as on the desktop:
+  // the finished song would replace it anyway.
+  const busy = mixer.isLoading || separation.busy;
+  let activity = "";
+  if (separation.busy) activity = separation.activity;
+  else if (mixer.isLoading) activity = "Loading stems…";
 
   const menu = (
     <>
       <header className="head">
         <h1 className="title">{SITE_NAME}</h1>
       </header>
+
+      <SeparatePanel separation={separation} disabled={mixer.isLoading} />
 
       <section className="section">
         <div className="load-actions">

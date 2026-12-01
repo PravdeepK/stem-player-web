@@ -1,5 +1,6 @@
 import type { FeedbackType } from "@stem-player-web/core";
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type RefObject, type SyntheticEvent } from "react";
+import { loadTurnstile, type Turnstile } from "../lib/turnstile";
 
 // Report a bug and Request a feature, as a modal on the page where the desktop
 // had its own window. The relay in server/feedback checks and posts the report.
@@ -312,51 +313,6 @@ export async function submitReport(
 }
 
 // --- Turnstile -------------------------------------------------------------
-
-interface TurnstileOptions {
-  sitekey: string;
-  action: string;
-  theme: "dark";
-  execution: "execute";
-  appearance: "interaction-only";
-  retry: "never";
-  callback: (token: string) => void;
-  "error-callback": () => void;
-  "timeout-callback": () => void;
-}
-
-interface Turnstile {
-  render(container: HTMLElement, options: TurnstileOptions): string | undefined;
-  execute(widgetId: string): void;
-  reset(widgetId: string): void;
-  remove(widgetId: string): void;
-}
-
-declare global {
-  interface Window {
-    turnstile?: Turnstile;
-  }
-}
-
-let turnstileScript: Promise<Turnstile> | null = null;
-
-// Loaded the first time the form opens, so a visit that never sends feedback
-// never talks to Cloudflare.
-function loadTurnstile() {
-  turnstileScript ??= new Promise<Turnstile>((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-    script.async = true;
-    script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("the script loaded without window.turnstile")));
-    script.onerror = () => {
-      turnstileScript = null;
-      script.remove();
-      reject(new Error("the script didn't load"));
-    };
-    document.head.append(script);
-  });
-  return turnstileScript;
-}
 
 type TokenResult = { ok: true; token: string } | { ok: false; code: "not_configured" | "turnstile_unavailable" | "turnstile_failed" };
 
