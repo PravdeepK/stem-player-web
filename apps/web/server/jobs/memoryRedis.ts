@@ -37,6 +37,8 @@ export function memoryRedis(now: () => number = Date.now): Redis {
     switch (String(name).toUpperCase()) {
       case "GET":
         return get(k)?.value ?? null;
+      case "MGET":
+        return [k, ...args.map(String)].map((name) => get(name)?.value ?? null);
       case "GETDEL": {
         const value = get(k)?.value ?? null;
         store.delete(k);

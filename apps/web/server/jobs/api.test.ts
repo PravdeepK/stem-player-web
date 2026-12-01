@@ -440,6 +440,18 @@ describe("GET /api/jobs/:id", () => {
     expect((await api()(call("GET", [jobId]))).status).toBe(502);
   });
 
+  test("a poll costs one Redis command, and still sees the kill switch", async () => {
+    const handle = api();
+    const { jobId } = await createJob(handle);
+    const command = vi.spyOn(redis, "command");
+    const transaction = vi.spyOn(redis, "transaction");
+    expect((await handle(call("GET", [jobId]))).status).toBe(200);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(transaction).not.toHaveBeenCalled();
+    await redis.command(["SET", SEPARATION_PAUSED_KEY, "1"]);
+    expect(JSON.parse((await handle(call("GET", [jobId]))).body).error).toBe("paused");
+  });
+
   test("a bad id never reaches Redis", async () => {
     const touched = vi.fn(async () => Promise.reject(new Error("should not be called")));
     const res = await api({ redis: { command: touched, transaction: touched } })(call("GET", ["job:../x"]));

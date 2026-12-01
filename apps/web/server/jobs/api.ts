@@ -12,6 +12,7 @@ import {
   JOB_TTL_SECONDS,
   MAX_UPLOAD_BYTES,
   MODEL_IDS,
+  SEPARATION_PAUSED_KEY,
   STEM_NAMES,
   jobKey,
   stemKey,
@@ -232,12 +233,13 @@ export function createJobsApi({
 
   // Every call checks the kill switch first. It fails closed, so a Redis
   // outage reads as paused.
-  async function gate(signal: AbortSignal): Promise<{ db: Redis; worker: Separator } | JobsResponse> {
+  // `checkPause: false` is for a caller that reads the kill switch itself.
+  async function gate(signal: AbortSignal, { checkPause = true } = {}): Promise<{ db: Redis; worker: Separator } | JobsResponse> {
     if (!redis || !separator || missing.length) {
       log.error(`[jobs] missing ${missing.join("; ")}`);
       return error(500, "not_configured");
     }
-    if (await isSeparationPaused(redis, signal)) return error(503, "paused");
+    if (checkPause && (await isSeparationPaused(redis, signal))) return error(503, "paused");
     return { db: redis, worker: separator };
   }
 
@@ -442,11 +444,17 @@ export function createJobsApi({
 
   async function status(jobId: string): Promise<JobsResponse> {
     const signal = AbortSignal.timeout(deadlineMs);
-    const gated = await gate(signal);
+    // A page polls this every 2 s, so the job and the kill switch come back in
+    // one command. Upstash bills per command, and EXISTS then GET would double
+    // what every poll costs. A Redis error fails closed, like the kill switch.
+    const gated = await gate(signal, { checkPause: false });
     if (!("db" in gated)) return gated;
     let job: JobStatus | null;
     try {
-      job = parseJob(await gated.db.command(["GET", jobKey(jobId)], signal));
+      const reply = await gated.db.command(["MGET", jobKey(jobId), SEPARATION_PAUSED_KEY], signal);
+      if (!Array.isArray(reply) || reply.length !== 2) throw new Error(`MGET gave ${JSON.stringify(reply)}`);
+      if (reply[1] !== null) return error(503, "paused");
+      job = parseJob(reply[0]);
     } catch (err) {
       log.error("[jobs] status:", reason(err));
       return error(503, "unavailable");
