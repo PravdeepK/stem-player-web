@@ -117,69 +117,85 @@ test("a challenge opens the menu if it was closed", async ({ page }) => {
   await expect(page.locator(".separate-turnstile.challenge")).toHaveCount(0);
 });
 
-test.describe("with Turnstile", () => {
+test("a song goes through every stage and opens under Recent", async ({ page }) => {
+  test.setTimeout(90_000);
+  const turnstile = await stubTurnstile(page);
+  await page.route("**/demo/*.m4a", (route) => route.fulfill({ contentType: "audio/mp4", body: wav() }));
 
-  test("a song goes through every stage and opens under Recent", async ({ page }) => {
-    test.setTimeout(90_000);
-    const turnstile = await stubTurnstile(page);
-    await page.route("**/demo/*.m4a", (route) => route.fulfill({ contentType: "audio/mp4", body: wav() }));
+  await chooseSong(page);
+  // Nothing talks to Cloudflare until a separation starts.
+  expect(turnstile.count).toBe(0);
 
-    await chooseSong(page);
-    // Nothing talks to Cloudflare until a separation starts.
-    expect(turnstile.count).toBe(0);
-
-    await page.getByRole("button", { name: "Separate" }).click();
-    const status = page.getByRole("status");
-    await expect(status).toBeVisible();
-    await expect.poll(() => page.evaluate(() => (window as unknown as { __turnstile?: { action: string } }).__turnstile?.action)).toBe("separate");
-    expect(turnstile.count).toBe(1);
-
-    // One job at a time: the button is gone and the picker is off until it's done.
-    await expect(page.getByRole("button", { name: "Separate" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Choose…" })).toBeDisabled();
-    await expect(page.getByRole("button", { name: "Play Demo Song" })).toBeDisabled();
-
-    await expect(status).toContainText("Separating…", { timeout: 30_000 });
-    await expect(status).toContainText(/\d+s elapsed/);
-
-    await expect(page.locator(".readout-title")).toHaveText("Test Song", { timeout: 45_000 });
-    await expect(page.locator(".err")).toHaveCount(0);
-    // The menu has closed over the loaded song, so the drawer is inert and
-    // out of the accessibility tree; its buttons are found by class.
-    await expect(page.locator("button.go")).not.toHaveAttribute("disabled");
-
-    // Playwright's WebKit has createWritable but every write fails with an
-    // UnknownError, so the cache is skipped there and the song plays without
-    // being kept. The same probe the cache makes decides what to expect.
-    const canCache = await page.evaluate(async () => {
-      try {
-        const root = await navigator.storage.getDirectory();
-        const probe = await root.getFileHandle(".e2e-probe", { create: true });
-        await (await probe.createWritable()).close();
-        await root.removeEntry(".e2e-probe");
-        return true;
-      } catch {
-        return false;
-      }
-    });
-    if (canCache) await expect(page.locator(".recent .row-value")).toHaveText(["Test Song"]);
+  // Uploading can last a few milliseconds against the mock bucket, too short
+  // to catch by polling, so every label the bar shows is recorded as it changes.
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    (window as unknown as { __labels: string[] }).__labels = seen;
+    new MutationObserver(() => {
+      const label = document.querySelector(".progress-line > span")?.textContent;
+      if (label && label !== seen.at(-1)) seen.push(label);
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
   });
 
-  for (const [code, status, message] of [
-    ["rate_limited", 429, "That's all the songs for today. Try again tomorrow."],
-    ["paused", 503, "Making stems is paused right now. Try again later."],
-  ] as const) {
-    test(`the server's ${code} answer is shown as it says it`, async ({ page }) => {
-      await stubTurnstile(page);
-      await page.route("**/api/jobs", (route) =>
-        route.request().method() === "POST"
-          ? route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ ok: false, error: code, message }) })
-          : route.continue(),
-      );
-      await chooseSong(page);
-      await page.getByRole("button", { name: "Separate" }).click();
-      await expect(page.locator(".err")).toHaveText(message);
-      await expect(page.getByRole("button", { name: "Separate" })).toBeEnabled();
-    });
-  }
+  await page.getByRole("button", { name: "Separate" }).click();
+  const status = page.getByRole("status");
+  await expect(status).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __turnstile?: { action: string } }).__turnstile?.action)).toBe("separate");
+  expect(turnstile.count).toBe(1);
+
+  // One job at a time: the button is gone and the picker is off until it's done.
+  await expect(page.getByRole("button", { name: "Separate" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Choose…" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Play Demo Song" })).toBeDisabled();
+
+  await expect(status).toContainText("Separating…", { timeout: 30_000 });
+  await expect(status).toContainText(/\d+s elapsed/);
+
+  await expect(page.locator(".readout-title")).toHaveText("Test Song", { timeout: 45_000 });
+  await expect(page.locator(".err")).toHaveCount(0);
+  // Getting ready comes twice: before the first stage, then as the worker starts.
+  expect(await page.evaluate(() => (window as unknown as { __labels: string[] }).__labels)).toEqual([
+    "Getting ready…",
+    "Uploading…",
+    "Waiting in line…",
+    "Getting ready…",
+    "Separating…",
+  ]);
+  // The menu has closed over the loaded song, so the drawer is inert and
+  // out of the accessibility tree; its buttons are found by class.
+  await expect(page.locator("button.go")).not.toHaveAttribute("disabled");
+
+  // Playwright's WebKit has createWritable but every write fails with an
+  // UnknownError, so the cache is skipped there and the song plays without
+  // being kept. The same probe the cache makes decides what to expect.
+  const canCache = await page.evaluate(async () => {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const probe = await root.getFileHandle(".e2e-probe", { create: true });
+      await (await probe.createWritable()).close();
+      await root.removeEntry(".e2e-probe");
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (canCache) await expect(page.locator(".recent .row-value")).toHaveText(["Test Song"]);
 });
+
+for (const [code, status, message] of [
+  ["rate_limited", 429, "That's all the songs for today. Try again tomorrow."],
+  ["paused", 503, "Making stems is paused right now. Try again later."],
+] as const) {
+  test(`the server's ${code} answer is shown as it says it`, async ({ page }) => {
+    await stubTurnstile(page);
+    await page.route("**/api/jobs", (route) =>
+      route.request().method() === "POST"
+        ? route.fulfill({ status, contentType: "application/json", body: JSON.stringify({ ok: false, error: code, message }) })
+        : route.continue(),
+    );
+    await chooseSong(page);
+    await page.getByRole("button", { name: "Separate" }).click();
+    await expect(page.locator(".err")).toHaveText(message);
+    await expect(page.getByRole("button", { name: "Separate" })).toBeEnabled();
+  });
+}
