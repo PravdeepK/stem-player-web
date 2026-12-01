@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "id": "site",
+      "allowed": {
+        "origins": ["https://stems-web-lyart.vercel.app"],
+        "methods": ["GET", "HEAD", "PUT"],
+        "headers": ["content-type"]
+      },
+      "maxAgeSeconds": 3600
+    }
+  ]
+}
