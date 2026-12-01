@@ -15,6 +15,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 from . import audio, r2
+from .jobs import TERMINAL_STATES
 from .contract import (
     ERROR_CODES,
     JOB_ID_PATTERN,
@@ -94,6 +95,14 @@ def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir
 
     song_path = os.path.join(workdir, "upload")
     try:
+        # The API creates the record before it calls, so a missing one is a
+        # job nobody is waiting for, and a finished one is a replay.
+        stored = jobs.read(job_id)
+        if stored is None:
+            return 404, error_response("internal", "no such job")
+        if stored.get("state") in TERMINAL_STATES:
+            return 409, error_response("internal", "the job has already finished")
+
         song_hash = bucket.download(upload_key(job_id), song_path)
         jobs.running(job_id, hash=song_hash)
 
@@ -221,7 +230,12 @@ def run_separation(job_id, expected_hash, *, bucket, jobs, workdir, deadline, de
     """The GPU function's body. Every outcome ends in the job record."""
     progress = Progress(jobs, job_id, clock=clock)
     try:
-        progress.stage("starting")
+        # False means the record expired or the job already ended, so nobody
+        # will read the result. None is a Redis error, which isn't a reason to
+        # drop a job that may be fine.
+        if progress.stage("starting") is False:
+            print(f"job {job_id} has no running record, so it won't be separated", flush=True)
+            return None
         song_path = os.path.join(workdir, "upload")
         song_hash = bucket.download(upload_key(job_id), song_path)
         # The presigned PUT stays valid for a few minutes, so the file could

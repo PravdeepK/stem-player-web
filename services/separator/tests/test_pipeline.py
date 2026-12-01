@@ -209,6 +209,28 @@ def test_too_long_is_refused_before_the_gpu(jobs, redis, tmp_path):
     assert record(redis)["state"] == "failed" and record(redis)["code"] == "too_long"
 
 
+@pytest.mark.parametrize("state", ["done", "failed"])
+def test_a_replayed_job_is_left_alone(jobs, redis, tmp_path, state):
+    keys = stem_keys(HASH)
+    finished = {**record(redis), "state": state, "hash": HASH}
+    finished.update({"stems": keys} if state == "done" else {"code": "decode"})
+    redis.data[f"job:{JOB_ID}"] = json.dumps(finished)
+    bucket = FakeBucket()
+
+    status, response, spawned = call(bucket, jobs, tmp_path)
+    assert status == 409 and response["ok"] is False
+    assert spawned == [] and bucket.deleted == []
+    assert record(redis) == finished
+
+
+def test_a_job_without_a_record_is_refused(jobs, redis, tmp_path):
+    redis.data.clear()
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    status, response, spawned = call(bucket, jobs, tmp_path)
+    assert status == 404 and response["ok"] is False
+    assert spawned == [] and upload_key(JOB_ID) in bucket.objects
+
+
 def test_missing_upload(jobs, redis, tmp_path):
     status, response, spawned = call(FakeBucket(), jobs, tmp_path)
     assert response["code"] == "internal"
@@ -436,6 +458,15 @@ def test_gpu_writes_four_aac_stems_and_finishes(jobs, redis, tmp_path):
     assert stored["state"] == "done" and stored["stems"] == keys and stored["progress"] == 1
     stages = [json.loads(c[2])["stage"] for c in redis.calls if c[0] == "SET"]
     assert stages[0] == "starting" and "separating" in stages
+
+
+def test_gpu_skips_a_job_that_already_ended(jobs, redis, tmp_path):
+    failed = {**record(redis), "state": "failed", "code": "internal"}
+    redis.data[f"job:{JOB_ID}"] = json.dumps(failed)
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    assert separate_song(bucket, jobs, tmp_path, separate=fake_separate(error=AssertionError())) is None
+    assert bucket.puts == []
+    assert record(redis) == failed
 
 
 def test_gpu_refuses_a_replaced_upload(jobs, redis, tmp_path):

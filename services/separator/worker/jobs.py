@@ -22,6 +22,9 @@ def post_json(url, token, payload, timeout=10):
         return json.load(response)
 
 
+TERMINAL_STATES = ("done", "failed")
+
+
 class RedisError(Exception):
     pass
 
@@ -50,9 +53,11 @@ class JobStore:
         return json.loads(raw) if raw is not None else None
 
     def write(self, job_id, state, **changes):
-        """Moves the job on. Returns False if the record has already expired."""
+        """Moves the job on. Returns False if the record has expired or the job
+        has already finished, since a late or replayed request must not turn a
+        done job into a failed one."""
         record = self.read(job_id)
-        if record is None:
+        if record is None or record.get("state") in TERMINAL_STATES:
             return False
         status = job_status(record, state=state, updated_at=self.clock(), **changes)
         self.command("SET", job_key(job_id), json.dumps(status), "XX", "KEEPTTL")

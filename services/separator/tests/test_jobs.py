@@ -35,12 +35,21 @@ def test_done(jobs, redis):
 
 
 def test_failed_has_a_code_and_no_stems(jobs, redis):
-    jobs.done(JOB_ID, HASH, stem_keys(HASH))
+    # A stray field in the stored record doesn't survive the rewrite.
+    redis.data[f"job:{JOB_ID}"] = json.dumps({**record(redis), "hash": HASH, "stems": stem_keys(HASH)})
     jobs.failed(JOB_ID, "write")
     got = record(redis)
     assert got["state"] == "failed"
     assert got["code"] == "write"
     assert "stems" not in got
+
+
+def test_a_finished_job_is_never_rewritten(jobs, redis):
+    jobs.done(JOB_ID, HASH, stem_keys(HASH))
+    done = record(redis)
+    assert jobs.failed(JOB_ID, "internal") is False
+    assert jobs.running(JOB_ID, stage="starting") is False
+    assert record(redis) == done
 
 
 def test_an_expired_record_stays_gone(jobs, redis):
