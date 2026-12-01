@@ -101,6 +101,8 @@ curl -s -X POST "$UPSTASH_REDIS_REST_URL" -H "Authorization: Bearer $UPSTASH_RED
 
 It uploads the song, creates a job record the way the API does, deletes any stems for that song first so every run reaches the GPU, and waits 90 s between runs so each one starts cold. It prints the timings of each stage, then makes one cached run, which should answer without starting the GPU. Afterwards, Modal's usage page for the app over those few minutes, divided by the number of runs, is the real cost per job. Run it again with a 10-minute song for the worst case. Pass `--t4-per-hour` with the price from Modal's pricing page to also get an estimate from the timings.
 
+The GPU function gets `GPU_CPU` cores beside the T4, 2 for now. More cores make the separation and the four encodes faster, which saves T4 seconds, but each core is billed too. During the measuring, deploy with `GPU_CPU` set to 1, 2 and 4 in turn, run the same song each time, and keep whichever costs least per job.
+
 ## Pins
 
 `requirements-gpu.in` is the desktop's list from `electron/stemEngine.js` with one change: torch is the `+cu126` build from PyTorch's index instead of the PyPI wheel. On Linux the PyPI wheel for 2.13.0 is built for CUDA 13, which needs a newer NVIDIA driver than a host is guaranteed to have, while CUDA 12.6 runs on any driver from the 12.x line. The CUDA libraries (`nvidia-*`, `triton`, `cuda-*`) are new to the list because the macOS wheel doesn't need them. ffmpeg comes from Debian's packages and isn't pinned.

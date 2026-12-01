@@ -23,6 +23,11 @@ TORCH_INDEX = "https://download.pytorch.org/whl/cu126"
 MODEL_CACHE = "/models"
 
 GPU_TIMEOUT = 300
+# Cores beside the T4. Demucs does its STFTs on the CPU, and the four AAC
+# encodes after it run side by side. More cores shorten the run, and every
+# second saved is a T4 second, but Modal bills each core too. 2 is a starting
+# point until the cost runs compare 1, 2 and 4.
+GPU_CPU = 2.0
 # Seconds before Modal's timeout when the worker gives up on its own, so it
 # still has time to mark the job failed. The done write is budgeted inside the
 # deadline, so this margin is only ever spent on a failed write (two Upstash
@@ -82,10 +87,7 @@ def jobs():
     image=gpu_image,
     secrets=secrets,
     gpu="T4",
-    # Demucs does its STFTs on the CPU, and the four AAC encodes after it run
-    # side by side, one core each. A T4 second costs several times what these
-    # cores do, so the shorter wall time pays for them.
-    cpu=4.0,
+    cpu=GPU_CPU,
     memory=4096,
     max_containers=1,
     timeout=GPU_TIMEOUT,

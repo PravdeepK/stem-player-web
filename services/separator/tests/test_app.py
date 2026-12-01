@@ -37,7 +37,8 @@ def test_gpu_limits():
     assert constant("GPU_TIMEOUT") == 300
     assert gpu["image"] == "gpu_image"
     assert "min_containers" not in gpu and "buffer_containers" not in gpu
-    assert float(gpu["cpu"]) >= 4
+    assert gpu["cpu"] == "GPU_CPU"
+    assert constant("GPU_CPU") == 2.0
 
 
 def test_worker_gives_up_before_modal_does():
