@@ -51,6 +51,18 @@ def test_endpoint_runs_without_a_gpu():
     assert int(endpoint["timeout"]) <= 60
     assert endpoint["retries"] == "0"
     assert int(endpoint["max_containers"]) <= 2
+    assert float(endpoint["cpu"]) <= 0.25
+    assert int(endpoint["memory"]) <= 512
+    assert int(endpoint["scaledown_window"]) <= 10
+
+
+def test_endpoint_needs_modal_proxy_auth():
+    for node in APP.body:
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "separate":
+            endpoint = [d for d in node.decorator_list if ast.unparse(d).startswith("modal.fastapi_endpoint")]
+            assert endpoint and "requires_proxy_auth=True" in ast.unparse(endpoint[0])
+            return
+    raise AssertionError("no separate endpoint")
 
 
 def test_both_need_the_secret():

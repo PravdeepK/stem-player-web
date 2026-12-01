@@ -96,17 +96,25 @@ def separate_song(job_id: str, song_hash: str):
         run_separation(job_id, song_hash, bucket=bucket(), jobs=jobs(), workdir=workdir, deadline=deadline)
 
 
+# The endpoint only streams the upload to disk, hashes it and runs ffprobe, so
+# a quarter of a core and 512 MB are plenty. Two containers let a second job
+# start while the first is still downloading a large upload, instead of
+# queueing behind it past the API's own time limit. A short scaledown means an
+# idle container costs seconds, not a minute.
 @app.function(
     image=cpu_image,
     secrets=secrets,
-    cpu=1.0,
-    memory=1024,
+    cpu=0.25,
+    memory=512,
     max_containers=2,
     timeout=60,
     retries=0,
-    scaledown_window=60,
+    scaledown_window=5,
 )
-@modal.fastapi_endpoint(method="POST")
+# Modal's proxy refuses a request without the workspace's proxy auth token
+# before any container starts, so a stranger who guesses the URL can't keep
+# one warm. The Bearer token is checked again inside.
+@modal.fastapi_endpoint(method="POST", requires_proxy_auth=True)
 async def separate(request: fastapi.Request):
     try:
         body = await request.json()

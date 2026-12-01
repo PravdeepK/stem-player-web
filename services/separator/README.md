@@ -71,6 +71,8 @@ SEPARATOR_TOKEN="$(openssl rand -hex 32)"; echo "$SEPARATOR_TOKEN"
 .venv/bin/modal deploy app.py
 ```
 
+The endpoint also sits behind Modal's proxy auth, which refuses a request before any container starts unless it carries a proxy auth token. Create one in the Modal dashboard under Settings, Proxy Auth Tokens. It comes as a token ID and a secret, which the site's production env takes as `SEPARATOR_PROXY_KEY` and `SEPARATOR_PROXY_SECRET`. The site sends them as the `Modal-Key` and `Modal-Secret` headers, next to the Bearer token.
+
 The deploy prints the endpoint's URL, something like `https://<workspace>--stems-separator-separate.modal.run`, which is what the site's Modal client calls.
 
 The first deploy builds the GPU image, which downloads torch with its CUDA libraries (several GB) and the `htdemucs` weights (84 MB) and loads them once with the Hugging Face hub switched off, so a missing file fails the build instead of a job. Later deploys reuse the cached layers unless a lock file changes.
@@ -79,7 +81,7 @@ The R2 key only needs object read and write on the one bucket. Deleting an uploa
 
 ## Measuring the cost of a job
 
-Modal bills a GPU container from boot until it scales down, so a job on its own pays the cold start, the separation and the 60 s idle window. With the app deployed and the secret's values exported in your shell:
+Modal bills a GPU container from boot until it scales down, so a job on its own pays the cold start, the separation and the 60 s idle window. With the app deployed, and the secret's values plus `SEPARATOR_PROXY_KEY` and `SEPARATOR_PROXY_SECRET` exported in your shell:
 
 ```sh
 .venv/bin/python measure_cost.py \

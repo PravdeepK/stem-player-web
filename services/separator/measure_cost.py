@@ -7,7 +7,8 @@ default gap, longer than the 60 s scaledown, every run pays a cold start.
 
     python measure_cost.py --endpoint https://...modal.run --song song.mp3
 
-It reads the same variables as the Modal secret from the environment. Modal's
+It reads the same variables as the Modal secret from the environment, plus
+SEPARATOR_PROXY_KEY and SEPARATOR_PROXY_SECRET for Modal's proxy auth. Modal's
 usage page is the real bill: compare it for the minutes this ran against the
 number of jobs. --t4-per-hour, if you pass today's T4 price from Modal's
 pricing page, prints an estimate from the timings as well.
@@ -32,7 +33,12 @@ def call_endpoint(url, token, job_id):
     body = json.dumps({"jobId": job_id, "uploadKey": upload_key(job_id), "model": "htdemucs"}).encode()
     request = urllib.request.Request(
         url, data=body, method="POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "Modal-Key": os.environ["SEPARATOR_PROXY_KEY"],
+            "Modal-Secret": os.environ["SEPARATOR_PROXY_SECRET"],
+        },
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.load(response)
