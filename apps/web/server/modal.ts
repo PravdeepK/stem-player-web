@@ -1,0 +1,115 @@
+// The call that starts a separation on the GPU worker, and the stand-in that
+// every deploy except production uses, so previews and local runs can't spend
+// GPU time.
+import { createHash } from "node:crypto";
+import {
+  HASH_LENGTH,
+  HASH_PATTERN,
+  STEM_NAMES,
+  stemKey,
+  type JobStatus,
+  type SeparateRequest,
+  type SeparateResponse,
+  type SeparationErrorCode,
+  type StemMap,
+} from "@stem-player-web/core";
+
+export interface Separator {
+  mock: boolean;
+  start(request: SeparateRequest, signal?: AbortSignal): Promise<SeparateResponse>;
+}
+
+export class SeparatorError extends Error {}
+
+const ERROR_CODES: readonly SeparationErrorCode[] = ["too_long", "decode", "model", "write", "timeout", "internal"];
+
+/**
+ * The worker's reply, or null when it isn't one. Cached stems have to sit under
+ * the worker's own hash, so a confused reply can't point a job at another
+ * song's keys.
+ */
+export function parseSeparateResponse(body: unknown): SeparateResponse | null {
+  if (!body || typeof body !== "object") return null;
+  const reply = body as Record<string, unknown>;
+  if (reply.ok === false) {
+    const { code, message } = reply;
+    if (!ERROR_CODES.includes(code as SeparationErrorCode)) return null;
+    return { ok: false, code: code as SeparationErrorCode, message: typeof message === "string" ? message : "" };
+  }
+  if (reply.ok !== true || typeof reply.hash !== "string" || !HASH_PATTERN.test(reply.hash)) return null;
+  const hash = reply.hash;
+  if (reply.cached === false) return { ok: true, hash, cached: false };
+  if (reply.cached !== true || !reply.stems || typeof reply.stems !== "object") return null;
+  const stems = reply.stems as Record<string, unknown>;
+  if (!STEM_NAMES.every((name) => stems[name] === stemKey(hash, name))) return null;
+  return { ok: true, hash, cached: true, stems: stemKeys(hash) };
+}
+
+const stemKeys = (hash: string) => Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(hash, name)])) as StemMap<string>;
+
+export function modalSeparator({ url, token, fetch = globalThis.fetch }: { url: string; token: string; fetch?: typeof globalThis.fetch }): Separator {
+  return {
+    mock: false,
+    async start(request, signal) {
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(request),
+          signal,
+        });
+      } catch (err) {
+        throw new SeparatorError(`separator unreachable: ${err instanceof Error ? err.message : err}`);
+      }
+      // A refusal comes back as a SeparateResponse with an error status, so the
+      // body is read either way.
+      const reply = parseSeparateResponse(await res.json().catch(() => null));
+      if (!reply) throw new SeparatorError(`separator answered ${res.status} without a usable reply`);
+      return reply;
+    },
+  };
+}
+
+// How long each stage of a mock job lasts, in milliseconds. Long enough to
+// watch the progress bar move, short enough not to wait on it.
+const MOCK_QUEUED_MS = 2000;
+const MOCK_STARTING_MS = 3000;
+const MOCK_SEPARATING_MS = 15000;
+
+/** A made-up worker hash, stable for a job so every poll agrees. */
+export const mockHash = (jobId: string) => createHash("sha256").update(jobId).digest("hex").slice(0, HASH_LENGTH);
+
+export const mockSeparator: Separator = {
+  mock: true,
+  async start({ jobId }) {
+    return { ok: true, hash: mockHash(jobId), cached: false };
+  },
+};
+
+/**
+ * What a job started against the mock looks like at `now`. The mock can't run
+ * anything in the background between polls, so a job stays "queued" in Redis
+ * and its later stages are worked out from when it was queued.
+ */
+export function mockJobView(job: JobStatus, now: number): JobStatus {
+  if (job.state !== "running" || job.stage !== "queued") return job;
+  const elapsed = now - job.updatedAt;
+  const hash = mockHash(job.jobId);
+  if (elapsed < MOCK_QUEUED_MS) return job;
+  if (elapsed < MOCK_QUEUED_MS + MOCK_STARTING_MS) {
+    return { ...job, stage: "starting", progress: (elapsed - MOCK_QUEUED_MS) / MOCK_STARTING_MS, hash, updatedAt: now };
+  }
+  const separating = elapsed - MOCK_QUEUED_MS - MOCK_STARTING_MS;
+  if (separating < MOCK_SEPARATING_MS) {
+    return { ...job, stage: "separating", progress: separating / MOCK_SEPARATING_MS, hash, updatedAt: now };
+  }
+  return { ...job, state: "done", stage: "separating", progress: 1, hash, stems: stemKeys(hash), updatedAt: now };
+}
+
+/** The real worker only on the production deploy with its URL and token; the mock anywhere else. */
+export function separatorFromEnv(env: Record<string, string | undefined>, fetch?: typeof globalThis.fetch): Separator {
+  const { SEPARATOR_URL: url, SEPARATOR_TOKEN: token } = env;
+  if (env.VERCEL_ENV !== "production" || !url || !token) return mockSeparator;
+  return modalSeparator({ url, token, fetch });
+}

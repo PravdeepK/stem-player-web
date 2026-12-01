@@ -1,0 +1,79 @@
+import { HASH_PATTERN, STEM_NAMES, stemKey, type JobStatus } from "@stem-player-web/core";
+import { describe, expect, test, vi } from "vitest";
+import { SeparatorError, mockHash, mockJobView, modalSeparator, parseSeparateResponse, separatorFromEnv } from "./modal";
+
+const HASH = "0123456789abcdef0123456789abcdef";
+const STEMS = Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(HASH, name)]));
+const REQUEST = { jobId: "3b241101-e2bb-4255-8caf-4136c566a962", uploadKey: "uploads/3b241101-e2bb-4255-8caf-4136c566a962", model: "htdemucs" as const };
+
+describe("parseSeparateResponse", () => {
+  test("takes the three shapes the worker sends", () => {
+    expect(parseSeparateResponse({ ok: true, hash: HASH, cached: false })).toEqual({ ok: true, hash: HASH, cached: false });
+    expect(parseSeparateResponse({ ok: true, hash: HASH, cached: true, stems: STEMS })).toEqual({ ok: true, hash: HASH, cached: true, stems: STEMS });
+    expect(parseSeparateResponse({ ok: false, code: "too_long", message: "over 10 minutes" })).toEqual({ ok: false, code: "too_long", message: "over 10 minutes" });
+  });
+
+  test("refuses cached stems that sit under another hash", () => {
+    const elsewhere = { ...STEMS, vocals: stemKey("f".repeat(32), "vocals") };
+    expect(parseSeparateResponse({ ok: true, hash: HASH, cached: true, stems: elsewhere })).toBeNull();
+  });
+
+  test("refuses a bad hash, an unknown error code or no body", () => {
+    expect(parseSeparateResponse({ ok: true, hash: "../../x", cached: false })).toBeNull();
+    expect(parseSeparateResponse({ ok: false, code: "nope", message: "" })).toBeNull();
+    expect(parseSeparateResponse(null)).toBeNull();
+  });
+});
+
+describe("modalSeparator", () => {
+  test("posts the request with the token and reads the reply", async () => {
+    const fetch = vi.fn(async () => Response.json({ ok: true, hash: HASH, cached: false }));
+    const separator = modalSeparator({ url: "https://worker.test/separate", token: "s3cret", fetch });
+    await expect(separator.start(REQUEST)).resolves.toEqual({ ok: true, hash: HASH, cached: false });
+    const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("https://worker.test/separate");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer s3cret");
+    expect(JSON.parse(init.body as string)).toEqual(REQUEST);
+  });
+
+  test("passes on a refusal sent with an error status", async () => {
+    const fetch = vi.fn(async () => Response.json({ ok: false, code: "decode", message: "not audio" }, { status: 422 }));
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST)).resolves.toMatchObject({ ok: false, code: "decode" });
+  });
+
+  test("throws when the worker is down or answers nonsense", async () => {
+    const down = vi.fn(async () => {
+      throw new TypeError("fetch failed");
+    });
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: down }).start(REQUEST)).rejects.toThrow(SeparatorError);
+    const html = vi.fn(async () => new Response("<h1>502</h1>", { status: 502 }));
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: html }).start(REQUEST)).rejects.toThrow(SeparatorError);
+  });
+});
+
+describe("mock separator", () => {
+  const queuedAt = Date.parse("2026-11-30T12:00:00Z");
+  const queued: JobStatus = { jobId: REQUEST.jobId, state: "running", stage: "queued", progress: 0, hash: null, createdAt: queuedAt - 5000, updatedAt: queuedAt };
+
+  test("walks a job through queued, starting and separating to done", () => {
+    expect(mockJobView(queued, queuedAt + 1000)).toEqual(queued);
+    expect(mockJobView(queued, queuedAt + 3500)).toMatchObject({ state: "running", stage: "starting", progress: 0.5 });
+    expect(mockJobView(queued, queuedAt + 12500)).toMatchObject({ state: "running", stage: "separating", progress: 0.5 });
+    const done = mockJobView(queued, queuedAt + 60000);
+    const hash = mockHash(REQUEST.jobId);
+    expect(HASH_PATTERN.test(hash)).toBe(true);
+    expect(done).toMatchObject({ state: "done", hash, stems: { drums: stemKey(hash, "drums") } });
+  });
+
+  test("leaves a job that isn't queued alone", () => {
+    const uploading: JobStatus = { ...queued, stage: "uploading" };
+    expect(mockJobView(uploading, queuedAt + 60000)).toBe(uploading);
+  });
+
+  test("is used everywhere but a configured production deploy", () => {
+    const env = { SEPARATOR_URL: "https://worker.test", SEPARATOR_TOKEN: "t" };
+    expect(separatorFromEnv({ ...env, VERCEL_ENV: "production" }).mock).toBe(false);
+    expect(separatorFromEnv({ ...env, VERCEL_ENV: "preview" }).mock).toBe(true);
+    expect(separatorFromEnv({ SEPARATOR_URL: env.SEPARATOR_URL, VERCEL_ENV: "production" }).mock).toBe(true);
+  });
+});
