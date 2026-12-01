@@ -2,9 +2,10 @@
 // but since iOS 18 a switch control (<input type="checkbox" switch>) plays the
 // system haptic tick when it toggles, and clicking its label from script
 // counts. iOS only plays it inside a user gesture (pointerup, click, keydown),
-// so a tap from a timer or an animation frame stays silent there. Desktops
-// have neither, and every call quietly does nothing, so callers never branch
-// on whether a tap actually happened.
+// so a tap from a timer or an animation frame stays silent there. Desktop
+// Safari and Firefox lack vibrate too and toggle the switch, which has no
+// haptic on a desktop. Wherever nothing can be felt, every call quietly does
+// nothing, so callers never branch on whether a tap actually happened.
 
 type HapticPattern = "generic" | "level";
 
