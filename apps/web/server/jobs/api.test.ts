@@ -1,0 +1,320 @@
+import {
+  JOB_ID_PATTERN,
+  JOB_TTL_SECONDS,
+  SEPARATION_PAUSED_KEY,
+  STEM_NAMES,
+  jobKey,
+  separationsTodayKey,
+  stemKey,
+  type JobStatus,
+  type SeparateRequest,
+  type SeparateResponse,
+} from "@stem-player-web/core";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import type { CreateJobResponse, JobResponse } from "../../lib/stemApi/jobs";
+import { utcDay, type Redis } from "../limits";
+import { mockSeparator, type Separator } from "../modal";
+import { mockStorage, type Storage } from "../r2";
+import { createJobsApi, jobsPath, pendingUploadKey, type JobsOptions, type JobsRequest } from "./api";
+import { memoryRedis } from "./memoryRedis";
+
+const HASH = "0123456789abcdef0123456789abcdef";
+const WORKER_HASH = "fedcba9876543210fedcba9876543210";
+const SONG = { size: 5_000_000, contentType: "audio/mpeg", model: "htdemucs" };
+const quiet = { log() {}, warn() {}, error() {} };
+
+// A bucket that holds whatever the test puts in it and signs nothing for real.
+function fakeStorage(objects: Record<string, number> = {}): Storage & { objects: Record<string, number> } {
+  return {
+    mock: false,
+    objects,
+    uploadUrl: (key, size, contentType) => `https://bucket.test/${key}?put&size=${size}&type=${encodeURIComponent(contentType)}`,
+    downloadUrl: (key) => `https://bucket.test/${key}?get`,
+    size: async (key) => objects[key] ?? null,
+  };
+}
+
+function workerStub(reply: SeparateResponse | Error): Separator & { calls: SeparateRequest[] } {
+  const calls: SeparateRequest[] = [];
+  return {
+    mock: false,
+    calls,
+    async start(request) {
+      calls.push(request);
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+  };
+}
+
+let clock: number;
+let redis: Redis;
+let turnstile: { success: boolean; action?: string; hostname?: string };
+const fetch = vi.fn(async () => Response.json(turnstile));
+
+beforeEach(() => {
+  clock = Date.parse("2026-11-30T18:00:00Z");
+  redis = memoryRedis(() => clock);
+  turnstile = { success: true, action: "separate", hostname: "stems.test" };
+  fetch.mockClear();
+});
+
+function api(options: JobsOptions = {}) {
+  return createJobsApi({
+    env: { TURNSTILE_SECRET_KEY: "secret", VERCEL_ENV: "production" },
+    fetch,
+    now: () => clock,
+    log: quiet,
+    redis,
+    storage: fakeStorage(),
+    separator: workerStub({ ok: true, hash: WORKER_HASH, cached: false }),
+    ...options,
+  });
+}
+
+function post(body: object, { ip = "203.0.113.5", token = "token" } = {}): JobsRequest {
+  return {
+    method: "POST",
+    path: [],
+    headers: { "content-type": "application/json", "x-turnstile-token": token, host: "stems.test" },
+    body: JSON.stringify(body),
+    ip,
+  };
+}
+
+const call = (method: string, path: string[]): JobsRequest => ({ method, path, headers: {}, body: "", ip: "203.0.113.5" });
+
+async function redisGet(key: string) {
+  const [value] = await redis.transaction([["GET", key]]);
+  return value as string | null;
+}
+
+async function createJob(handle: ReturnType<typeof api>, body: object = SONG) {
+  const res = await handle(post(body));
+  expect(res.status).toBe(201);
+  return JSON.parse(res.body) as Extract<CreateJobResponse, { cached: false }>;
+}
+
+describe("kill switch", () => {
+  test("pauses every endpoint", async () => {
+    const handle = api();
+    const { jobId } = await createJob(handle);
+    await redis.transaction([["SET", SEPARATION_PAUSED_KEY, "1"]]);
+    for (const req of [post(SONG), call("POST", [jobId, "start"]), call("GET", [jobId])]) {
+      const res = await handle(req);
+      expect(res.status).toBe(503);
+      expect(JSON.parse(res.body).error).toBe("paused");
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  test("reads as paused when Redis is down", async () => {
+    const down: Redis = { transaction: async () => Promise.reject(new Error("unreachable")) };
+    const res = await api({ redis: down })(post(SONG));
+    expect(JSON.parse(res.body).error).toBe("paused");
+  });
+});
+
+describe("configuration", () => {
+  test("refuses to run without the Turnstile secret", async () => {
+    const res = await api({ env: { VERCEL_ENV: "production" } })(post(SONG));
+    expect(res.status).toBe(500);
+    expect(JSON.parse(res.body).error).toBe("not_configured");
+  });
+
+  test("production never falls back to the mock bucket or worker", async () => {
+    expect((await api({ storage: mockStorage() })(post(SONG))).status).toBe(500);
+    expect((await api({ separator: mockSeparator })(post(SONG))).status).toBe(500);
+  });
+});
+
+describe("POST /api/jobs", () => {
+  test.each([
+    [{ ...SONG, size: 100_000_001 }, 413, "too_large"],
+    [{ ...SONG, size: 0 }, 400, "invalid_field"],
+    [{ ...SONG, contentType: "audio/ogg" }, 415, "unsupported_type"],
+    [{ ...SONG, model: "htdemucs_ft" }, 400, "unsupported_model"],
+    [{ ...SONG, hash: "../stems" }, 400, "invalid_field"],
+  ])("refuses %o before any outside call", async (body, status, code) => {
+    const res = await api()(post(body));
+    expect(res.status).toBe(status);
+    expect(JSON.parse(res.body).error).toBe(code);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test("needs a Turnstile token that Cloudflare accepts for this form and host", async () => {
+    expect((await api()(post(SONG, { token: "" }))).status).toBe(403);
+    turnstile = { success: true, action: "feedback", hostname: "stems.test" };
+    expect((await api()(post(SONG))).status).toBe(403);
+    turnstile = { success: true, action: "separate", hostname: "evil.test" };
+    expect((await api()(post(SONG))).status).toBe(403);
+    turnstile = { success: false };
+    expect((await api()(post(SONG))).status).toBe(403);
+  });
+
+  test("off production, takes Cloudflare's test answers that name no form", async () => {
+    turnstile = { success: true };
+    const res = await api({ env: { TURNSTILE_SECRET_KEY: "secret" }, storage: mockStorage(), separator: mockSeparator })(post(SONG));
+    expect(res.status).toBe(201);
+  });
+
+  test("creates a job and a PUT URL with the declared size and type signed in", async () => {
+    const res = await createJob(api());
+    expect(res.jobId).toMatch(JOB_ID_PATTERN);
+    expect(res.uploadUrl).toBe(`https://bucket.test/uploads/${res.jobId}?put&size=5000000&type=audio%2Fmpeg`);
+    const job = JSON.parse((await redisGet(jobKey(res.jobId)))!) as JobStatus;
+    expect(job).toMatchObject({ state: "running", stage: "uploading", progress: 0, hash: null });
+  });
+
+  test("a job record expires after a day", async () => {
+    const { jobId } = await createJob(api());
+    clock += (JOB_TTL_SECONDS - 1) * 1000;
+    expect(await redisGet(jobKey(jobId))).not.toBeNull();
+    clock += 2000;
+    expect(await redisGet(jobKey(jobId))).toBeNull();
+  });
+
+  test("returns cached stems for a known hash, with no upload and no count against the limits", async () => {
+    const objects = Object.fromEntries(STEM_NAMES.map((name) => [stemKey(HASH, name), 1000]));
+    const res = await api({ storage: fakeStorage(objects) })(post({ ...SONG, hash: HASH }));
+    expect(res.status).toBe(200);
+    const body = JSON.parse(res.body) as CreateJobResponse;
+    expect(body).toEqual({ ok: true, cached: true, stems: Object.fromEntries(STEM_NAMES.map((name) => [name, `https://bucket.test/${stemKey(HASH, name)}?get`])) });
+    expect(await redisGet(separationsTodayKey(utcDay(clock)))).toBeNull();
+  });
+
+  test("an unknown hash gets a normal job, and nothing is stored under it", async () => {
+    const storage = fakeStorage({ [stemKey(HASH, "vocals")]: 1000 });
+    const res = await createJob(api({ storage }), { ...SONG, hash: HASH });
+    const job = JSON.parse((await redisGet(jobKey(res.jobId)))!) as JobStatus;
+    expect(job.hash).toBeNull();
+    expect(await redisGet(pendingUploadKey(res.jobId))).not.toContain(HASH);
+  });
+
+  test("allows three songs a day per IP", async () => {
+    const handle = api();
+    for (let i = 0; i < 3; i++) await createJob(handle);
+    const res = await handle(post(SONG));
+    expect(res.status).toBe(429);
+    expect(res.headers["Retry-After"]).toBe(String(6 * 60 * 60));
+    expect((await handle(post(SONG, { ip: "198.51.100.7" }))).status).toBe(201);
+  });
+
+  test("allows fifty songs a day overall", async () => {
+    const handle = api();
+    for (let i = 0; i < 50; i++) expect((await handle(post(SONG, { ip: `10.0.0.${i}` }))).status).toBe(201);
+    expect((await handle(post(SONG, { ip: "10.0.1.1" }))).status).toBe(429);
+  });
+});
+
+describe("POST /api/jobs/:id/start", () => {
+  test("hands an uploaded song to the worker once", async () => {
+    const storage = fakeStorage();
+    const separator = workerStub({ ok: true, hash: WORKER_HASH, cached: false });
+    const handle = api({ storage, separator });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+
+    const res = await handle(call("POST", [jobId, "start"]));
+    expect(res.status).toBe(200);
+    expect((JSON.parse(res.body) as JobResponse).job).toMatchObject({ state: "running", stage: "queued" });
+    expect(separator.calls).toEqual([{ jobId, uploadKey: `uploads/${jobId}`, model: "htdemucs" }]);
+
+    const again = await handle(call("POST", [jobId, "start"]));
+    expect(again.status).toBe(409);
+    expect(separator.calls).toHaveLength(1);
+  });
+
+  test("waits for the upload and can be tried again", async () => {
+    const storage = fakeStorage();
+    const handle = api({ storage });
+    const { jobId } = await createJob(handle);
+    expect((await handle(call("POST", [jobId, "start"]))).status).toBe(409);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    expect((await handle(call("POST", [jobId, "start"]))).status).toBe(200);
+  });
+
+  test("refuses an upload whose size isn't the declared one", async () => {
+    const storage = fakeStorage();
+    const separator = workerStub({ ok: true, hash: WORKER_HASH, cached: false });
+    const handle = api({ storage, separator });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size + 1;
+    const res = await handle(call("POST", [jobId, "start"]));
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.body).error).toBe("upload_mismatch");
+    expect(separator.calls).toHaveLength(0);
+  });
+
+  test("finishes straight away when the worker already has the stems", async () => {
+    const storage = fakeStorage();
+    const stems = Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(WORKER_HASH, name)])) as Record<(typeof STEM_NAMES)[number], string>;
+    const handle = api({ storage, separator: workerStub({ ok: true, hash: WORKER_HASH, cached: true, stems }) });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    const body = JSON.parse((await handle(call("POST", [jobId, "start"]))).body) as JobResponse;
+    expect(body.job).toMatchObject({ state: "done", hash: WORKER_HASH });
+    expect(body.stems?.bass).toBe(`https://bucket.test/${stemKey(WORKER_HASH, "bass")}?get`);
+    expect(JSON.parse((await redisGet(jobKey(jobId)))!).state).toBe("done");
+  });
+
+  test("records the worker's refusal", async () => {
+    const storage = fakeStorage();
+    const handle = api({ storage, separator: workerStub({ ok: false, code: "too_long", message: "over the limit" }) });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    const body = JSON.parse((await handle(call("POST", [jobId, "start"]))).body) as JobResponse;
+    expect(body.job).toMatchObject({ state: "failed", code: "too_long" });
+  });
+
+  test("marks the job failed when the worker can't be reached", async () => {
+    const storage = fakeStorage();
+    const handle = api({ storage, separator: workerStub(new Error("down")) });
+    const { jobId } = await createJob(handle);
+    storage.objects[`uploads/${jobId}`] = SONG.size;
+    expect((await handle(call("POST", [jobId, "start"]))).status).toBe(502);
+    expect(JSON.parse((await redisGet(jobKey(jobId)))!)).toMatchObject({ state: "failed", code: "internal" });
+  });
+
+  test("a job that doesn't exist is not found", async () => {
+    expect((await api()(call("POST", ["3b241101-e2bb-4255-8caf-4136c566a962", "start"]))).status).toBe(404);
+  });
+});
+
+describe("GET /api/jobs/:id", () => {
+  test("walks a mock job to the demo song's stems", async () => {
+    turnstile = { success: true };
+    const handle = api({ env: { TURNSTILE_SECRET_KEY: "secret" }, storage: mockStorage("/demo"), separator: mockSeparator });
+    const created = JSON.parse((await handle(post(SONG))).body) as Extract<CreateJobResponse, { cached: false }>;
+    expect(created.uploadUrl).toBeNull();
+    expect((await handle(call("POST", [created.jobId, "start"]))).status).toBe(200);
+
+    clock += 4000;
+    expect((JSON.parse((await handle(call("GET", [created.jobId]))).body) as JobResponse).job.stage).toBe("starting");
+    clock += 60_000;
+    const done = JSON.parse((await handle(call("GET", [created.jobId]))).body) as JobResponse;
+    expect(done.job.state).toBe("done");
+    expect(done.stems?.vocals).toBe("/demo/demo/vocals.m4a");
+  });
+
+  test("never signs stems outside the job's own hash", async () => {
+    const jobId = "3b241101-e2bb-4255-8caf-4136c566a962";
+    const stems = Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(WORKER_HASH, name)]));
+    const job = { jobId, state: "done", stage: "separating", progress: 1, hash: HASH, stems, createdAt: clock, updatedAt: clock };
+    await redis.transaction([["SET", jobKey(jobId), JSON.stringify(job)]]);
+    expect((await api()(call("GET", [jobId]))).status).toBe(502);
+  });
+
+  test("turns away bad ids, unknown jobs and the wrong method", async () => {
+    const handle = api();
+    expect((await handle(call("GET", ["not-a-job"]))).status).toBe(404);
+    expect((await handle(call("GET", ["3b241101-e2bb-4255-8caf-4136c566a962"]))).status).toBe(404);
+    expect((await handle(call("POST", ["3b241101-e2bb-4255-8caf-4136c566a962"]))).status).toBe(405);
+    expect((await handle(call("GET", []))).status).toBe(405);
+  });
+});
+
+test("jobsPath splits the route's URL", () => {
+  expect(jobsPath("/api/jobs")).toEqual([]);
+  expect(jobsPath("/api/jobs/abc/start?x=1")).toEqual(["abc", "start"]);
+});

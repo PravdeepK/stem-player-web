@@ -1,0 +1,428 @@
+// The separation API behind /api/jobs. Like the feedback relay, the handler is
+// plain data in, data out, so the route and the tests drive the same code.
+//
+//   POST /api/jobs            check the song, then return cached stems or an upload URL
+//   POST /api/jobs/:id/start  check the upload landed, then hand it to the worker
+//   GET  /api/jobs/:id        the job's status, with stem URLs once it's done
+import { randomUUID } from "node:crypto";
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
+import {
+  HASH_PATTERN,
+  JOB_ID_PATTERN,
+  JOB_TTL_SECONDS,
+  MODEL_IDS,
+  STEM_NAMES,
+  jobKey,
+  stemKey,
+  uploadKey,
+  type JobStatus,
+  type ModelId,
+  type SeparateResponse,
+  type StemMap,
+} from "@stem-player-web/core";
+import { TURNSTILE_ACTION, TURNSTILE_HEADER, type CreateJobResponse, type JobResponse } from "../../lib/stemApi/jobs";
+import { MAX_UPLOAD_BYTES, UPLOAD_CONTENT_TYPES, UPLOAD_URL_TTL_SECONDS } from "../../lib/stemApi/uploadLimitsShim";
+import { clientIp, readBody } from "../feedback/relay";
+import { MAX_TOKEN_LENGTH, verifyTurnstile } from "../feedback/turnstile";
+import { takeDaily, upstashFromEnv, type Redis } from "../limits";
+import { isSeparationPaused, SEPARATION_LIMIT } from "../limitsShim";
+import { mockJobView, separatorFromEnv, type Separator } from "../modal";
+import { storageFromEnv, type Storage } from "../r2";
+import { memoryRedis } from "./memoryRedis";
+
+// The request bodies are a handful of fields.
+const MAX_BODY_BYTES = 1024;
+// Vercel stops the function at 10 s. Every outside call shares this deadline,
+// which leaves time to send an error before that.
+const DEADLINE_MS = 8000;
+// Long enough to fetch four stems on a slow phone. Only the start of each
+// download has to fall inside it.
+export const STEM_URL_TTL_SECONDS = 10 * 60;
+// What the browser declared when it asked for an upload URL, kept until the job
+// starts. GETDEL on it is what lets a job start only once.
+export const pendingUploadKey = (jobId: string) => `${jobKey(jobId)}:upload`;
+const PENDING_UPLOAD_TTL_SECONDS = 60 * 60;
+
+const MESSAGES = {
+  method_not_allowed: "That method isn't allowed here.",
+  not_found: "There's no such job.",
+  not_configured: "Making stems isn't set up on this deploy.",
+  paused: "Making stems is paused right now. Try again later.",
+  unsupported_media_type: "Send JSON.",
+  payload_too_large: "The request is too large.",
+  invalid_json: "The request isn't valid JSON.",
+  invalid_field: "The request isn't valid.",
+  too_large: `Songs can be up to ${MAX_UPLOAD_BYTES / 1_000_000} MB.`,
+  unsupported_type: "That file type isn't supported. Use mp3, wav, flac, m4a or mp4.",
+  unsupported_model: "That model isn't available.",
+  turnstile_failed: "The bot check didn't pass. Try again.",
+  rate_limited: "That's all the songs for today. Try again tomorrow.",
+  unavailable: "Can't make stems just now. Try again in a bit.",
+  already_started: "That job has already started.",
+  not_uploaded: "The song hasn't finished uploading.",
+  upload_mismatch: "The uploaded file isn't the one that was declared.",
+  separator_error: "The separator didn't take the song. Try again in a bit.",
+  internal: "Something went wrong.",
+};
+
+export type ErrorCode = keyof typeof MESSAGES;
+
+export interface JobsRequest {
+  method?: string;
+  // The path after /api/jobs, split on "/".
+  path: string[];
+  headers: IncomingHttpHeaders;
+  body: string;
+  tooLarge?: boolean;
+  ip: string;
+}
+
+export interface JobsResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+type Log = Pick<Console, "log" | "warn" | "error">;
+
+export interface JobsOptions {
+  env?: Record<string, string | undefined>;
+  fetch?: typeof globalThis.fetch;
+  now?: () => number;
+  log?: Log;
+  redis?: Redis | null;
+  storage?: Storage;
+  separator?: Separator;
+  deadlineMs?: number;
+}
+
+function json(status: number, body: object, extraHeaders: Record<string, string> = {}): JobsResponse {
+  return {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...extraHeaders },
+    body: JSON.stringify(body),
+  };
+}
+
+function error(status: number, code: ErrorCode, extra: Record<string, unknown> = {}, extraHeaders?: Record<string, string>) {
+  return json(status, { ok: false, error: code, message: MESSAGES[code], ...extra }, extraHeaders);
+}
+
+function header(headers: IncomingHttpHeaders, name: string) {
+  const value = headers[name];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+interface PendingUpload {
+  size: number;
+  contentType: string;
+  model: ModelId;
+}
+
+function parseJson(text: unknown): unknown {
+  if (typeof text !== "string") return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+// Only Redis has written these, but a record from a worker on another version
+// of the shapes should read as broken rather than crash a poll.
+function parseJob(text: unknown): JobStatus | null {
+  const job = parseJson(text) as Partial<JobStatus> | null;
+  if (!job || typeof job !== "object" || typeof job.jobId !== "string" || typeof job.stage !== "string") return null;
+  if (job.state !== "running" && job.state !== "done" && job.state !== "failed") return null;
+  if (typeof job.progress !== "number" || typeof job.createdAt !== "number" || typeof job.updatedAt !== "number") return null;
+  return job as JobStatus;
+}
+
+function parsePending(text: unknown): PendingUpload | null {
+  const pending = parseJson(text) as Partial<PendingUpload> | null;
+  if (!pending || typeof pending.size !== "number" || typeof pending.contentType !== "string") return null;
+  if (!MODEL_IDS.includes(pending.model as ModelId)) return null;
+  return pending as PendingUpload;
+}
+
+type Checked = { ok: true; request: PendingUpload & { hash?: string } } | { ok: false; status: number; code: ErrorCode; field?: string };
+
+function checkCreate(input: unknown): Checked {
+  if (!input || typeof input !== "object") return { ok: false, status: 400, code: "invalid_field" };
+  const { size, contentType, model, hash } = input as Record<string, unknown>;
+  if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) return { ok: false, status: 400, code: "invalid_field", field: "size" };
+  if (size > MAX_UPLOAD_BYTES) return { ok: false, status: 413, code: "too_large" };
+  if (!(UPLOAD_CONTENT_TYPES as readonly unknown[]).includes(contentType)) return { ok: false, status: 415, code: "unsupported_type" };
+  if (!MODEL_IDS.includes(model as ModelId)) return { ok: false, status: 400, code: "unsupported_model" };
+  if (hash !== undefined && (typeof hash !== "string" || !HASH_PATTERN.test(hash))) return { ok: false, status: 400, code: "invalid_field", field: "hash" };
+  return { ok: true, request: { size, contentType: contentType as string, model: model as ModelId, hash: hash as string | undefined } };
+}
+
+const reason = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+export function createJobsApi({
+  env = process.env,
+  fetch = globalThis.fetch,
+  now = Date.now,
+  log = console,
+  redis: givenRedis,
+  storage = storageFromEnv(env, fetch),
+  separator = separatorFromEnv(env, fetch),
+  deadlineMs = DEADLINE_MS,
+}: JobsOptions = {}) {
+  const production = env.VERCEL_ENV === "production";
+  // Off Vercel, with no Upstash keys, `next dev` keeps jobs in memory.
+  const redis = givenRedis !== undefined ? givenRedis : (upstashFromEnv(env, fetch) ?? (env.VERCEL === "1" ? null : memoryRedis(now)));
+
+  function missingConfig() {
+    const missing = [
+      !redis && "UPSTASH_REDIS_REST_URL or UPSTASH_REDIS_REST_TOKEN",
+      !env.TURNSTILE_SECRET_KEY && "TURNSTILE_SECRET_KEY",
+      // Production never falls back to the mocks: a half-set-up deploy would
+      // hand people the demo song's stems in place of their own.
+      production && storage.mock && "R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY or R2_BUCKET",
+      production && separator.mock && "SEPARATOR_URL or SEPARATOR_TOKEN",
+    ].filter(Boolean);
+    if (missing.length) log.error(`[jobs] missing ${missing.join("; ")}`);
+    return missing.length > 0;
+  }
+
+  // Every call checks the kill switch first. It fails closed, so a Redis
+  // outage reads as paused.
+  async function gate(signal: AbortSignal): Promise<{ redis: Redis } | JobsResponse> {
+    if (!redis || missingConfig()) return error(500, "not_configured");
+    if (await isSeparationPaused(redis, signal)) return error(503, "paused");
+    return { redis };
+  }
+
+  function stemUrls(job: JobStatus & { state: "done" }): StemMap<string> | null {
+    if (!HASH_PATTERN.test(job.hash)) return null;
+    // Only keys under the job's own hash get signed, whatever the record says.
+    if (!STEM_NAMES.every((name) => job.stems?.[name] === stemKey(job.hash, name))) return null;
+    return Object.fromEntries(STEM_NAMES.map((name) => [name, storage.downloadUrl(stemKey(job.hash, name), STEM_URL_TTL_SECONDS)])) as StemMap<string>;
+  }
+
+  function jobReply(job: JobStatus, status = 200): JobsResponse {
+    if (job.state !== "done") return json(status, { ok: true, job } satisfies JobResponse);
+    const stems = stemUrls(job);
+    if (!stems) {
+      log.error(`[jobs] ${job.jobId} is done with stems outside its hash`);
+      return error(502, "internal");
+    }
+    return json(status, { ok: true, job, stems } satisfies JobResponse);
+  }
+
+  async function writeJob(db: Redis, job: JobStatus, signal: AbortSignal) {
+    await db.transaction([["SET", jobKey(job.jobId), JSON.stringify(job), "KEEPTTL"]], signal);
+  }
+
+  async function create(req: JobsRequest): Promise<JobsResponse> {
+    const signal = AbortSignal.timeout(deadlineMs);
+    const gated = await gate(signal);
+    if (!("redis" in gated)) return gated;
+    const db = gated.redis;
+
+    // The request is checked before Turnstile and the limits, so a mistake
+    // costs no outside calls and none of the visitor's allowance.
+    if (!/^application\/json\s*(;|$)/i.test(header(req.headers, "content-type") || "")) return error(415, "unsupported_media_type");
+    if (req.tooLarge || Buffer.byteLength(req.body || "") > MAX_BODY_BYTES) return error(413, "payload_too_large");
+    const input = parseJson(req.body);
+    if (input === null) return error(400, "invalid_json");
+    const checked = checkCreate(input);
+    if (!checked.ok) return error(checked.status, checked.code, checked.field ? { field: checked.field } : {});
+    const { size, contentType, model, hash } = checked.request;
+
+    const token = header(req.headers, TURNSTILE_HEADER) || "";
+    if (!token || token.length > MAX_TOKEN_LENGTH) return error(403, "turnstile_failed");
+    // Cloudflare's test keys, used off production, can't say where the widget
+    // ran, so only production checks the action and hostname.
+    const host = header(req.headers, "host");
+    const expect = production && host ? { action: TURNSTILE_ACTION, hostnames: new Set([new URL(`https://${host}`).hostname]) } : undefined;
+    try {
+      const verdict = await verifyTurnstile({ secret: env.TURNSTILE_SECRET_KEY!, token, ip: req.ip, expect, fetch, signal });
+      if (!verdict.ok) {
+        log.warn(`[jobs] turnstile refused: ${verdict.codes.join(", ") || "no reason"}`);
+        return error(403, "turnstile_failed");
+      }
+    } catch (err) {
+      log.error("[jobs] turnstile:", reason(err));
+      return error(503, "unavailable");
+    }
+
+    // Stems that already exist cost nothing to hand out, so a cache hit is
+    // looked up before the daily limits and doesn't count against them. The
+    // browser's hash only ever reads here; nothing is written under it.
+    if (hash) {
+      try {
+        const sizes = await Promise.all(STEM_NAMES.map((name) => storage.size(stemKey(hash, name), signal)));
+        if (sizes.every((s) => s !== null)) {
+          const stems = Object.fromEntries(STEM_NAMES.map((name) => [name, storage.downloadUrl(stemKey(hash, name), STEM_URL_TTL_SECONDS)]));
+          log.log("[jobs] cache hit from the browser's hash");
+          return json(200, { ok: true, cached: true, stems: stems as StemMap<string> } satisfies CreateJobResponse);
+        }
+      } catch (err) {
+        log.error("[jobs] cache lookup:", reason(err));
+        return error(503, "unavailable");
+      }
+    }
+
+    try {
+      const take = await takeDaily(db, SEPARATION_LIMIT, req.ip, { now: now(), signal });
+      if (!take.ok) return error(429, "rate_limited", { retryAfter: take.retryAfter }, { "Retry-After": String(take.retryAfter) });
+
+      const jobId = randomUUID();
+      const at = now();
+      const job: JobStatus = { jobId, state: "running", stage: "uploading", progress: 0, hash: null, createdAt: at, updatedAt: at };
+      const pending: PendingUpload = { size, contentType, model };
+      await db.transaction(
+        [
+          ["SET", jobKey(jobId), JSON.stringify(job), "EX", JOB_TTL_SECONDS],
+          ["SET", pendingUploadKey(jobId), JSON.stringify(pending), "EX", PENDING_UPLOAD_TTL_SECONDS],
+        ],
+        signal,
+      );
+      const uploadUrl = storage.uploadUrl(uploadKey(jobId), size, contentType, UPLOAD_URL_TTL_SECONDS);
+      log.log(`[jobs] created ${jobId}`);
+      return json(201, { ok: true, cached: false, jobId, uploadUrl } satisfies CreateJobResponse);
+    } catch (err) {
+      log.error("[jobs] create:", reason(err));
+      return error(503, "unavailable");
+    }
+  }
+
+  async function start(jobId: string): Promise<JobsResponse> {
+    const signal = AbortSignal.timeout(deadlineMs);
+    const gated = await gate(signal);
+    if (!("redis" in gated)) return gated;
+    const db = gated.redis;
+
+    let job: JobStatus | null;
+    let pending: PendingUpload | null;
+    try {
+      const [rawPending, rawJob] = await db.transaction([["GETDEL", pendingUploadKey(jobId)], ["GET", jobKey(jobId)]], signal);
+      pending = parsePending(rawPending);
+      job = parseJob(rawJob);
+    } catch (err) {
+      log.error("[jobs] start:", reason(err));
+      return error(503, "unavailable");
+    }
+    if (!job) return error(404, "not_found");
+    if (!pending) return error(409, "already_started");
+
+    // Until the worker is called, anything that goes wrong puts the claim back
+    // so the page can try again.
+    const putBack = () =>
+      db
+        .transaction([["SET", pendingUploadKey(jobId), JSON.stringify(pending), "EX", PENDING_UPLOAD_TTL_SECONDS]], signal)
+        .catch((err) => log.error(`[jobs] couldn't put ${jobId}'s upload claim back:`, reason(err)));
+
+    // The mock bucket holds nothing, so the declared size stands in for it.
+    let size: number | null;
+    try {
+      size = storage.mock ? pending.size : await storage.size(uploadKey(jobId), signal);
+    } catch (err) {
+      log.error("[jobs] upload check:", reason(err));
+      await putBack();
+      return error(503, "unavailable");
+    }
+    if (size === null) {
+      await putBack();
+      return error(409, "not_uploaded");
+    }
+    // The PUT URL already pins the size, so this only trips if that check
+    // ever stops working. The job is left to expire.
+    if (size !== pending.size || size > MAX_UPLOAD_BYTES) {
+      log.warn(`[jobs] ${jobId} uploaded ${size} bytes after declaring ${pending.size}`);
+      return error(400, "upload_mismatch");
+    }
+
+    const queued: JobStatus = { ...job, state: "running", stage: "queued", progress: 0, updatedAt: now() };
+    try {
+      await writeJob(db, queued, signal);
+    } catch (err) {
+      log.error("[jobs] queue:", reason(err));
+      await putBack();
+      return error(503, "unavailable");
+    }
+
+    let reply: SeparateResponse;
+    try {
+      reply = await separator.start({ jobId, uploadKey: uploadKey(jobId), model: pending.model }, signal);
+    } catch (err) {
+      // The worker may or may not have the job. If it does, its own writes
+      // replace this record.
+      log.error("[jobs] separator:", reason(err));
+      await writeJob(db, { ...queued, state: "failed", code: "internal", updatedAt: now() }, signal).catch((e) =>
+        log.error("[jobs] couldn't mark the job failed:", reason(e)),
+      );
+      return error(502, "separator_error");
+    }
+    if (reply.ok && !reply.cached) {
+      // The worker owns the record from here, so nothing more is written.
+      log.log(`[jobs] started ${jobId}`);
+      return jobReply(queued);
+    }
+    const settled: JobStatus = reply.ok
+      ? { ...queued, state: "done", stage: "separating", progress: 1, hash: reply.hash, stems: reply.stems, updatedAt: now() }
+      : { ...queued, state: "failed", code: reply.code, updatedAt: now() };
+    if (reply.ok) log.log(`[jobs] ${jobId} matched cached stems`);
+    else log.warn(`[jobs] worker refused ${jobId}: ${reply.code} ${reply.message}`);
+    try {
+      await writeJob(db, settled, signal);
+    } catch (err) {
+      log.error("[jobs] couldn't save the worker's answer:", reason(err));
+      return error(503, "unavailable");
+    }
+    return jobReply(settled);
+  }
+
+  async function status(jobId: string): Promise<JobsResponse> {
+    const signal = AbortSignal.timeout(deadlineMs);
+    const gated = await gate(signal);
+    if (!("redis" in gated)) return gated;
+    let job: JobStatus | null;
+    try {
+      const [raw] = await gated.redis.transaction([["GET", jobKey(jobId)]], signal);
+      job = parseJob(raw);
+    } catch (err) {
+      log.error("[jobs] status:", reason(err));
+      return error(503, "unavailable");
+    }
+    if (!job) return error(404, "not_found");
+    return jobReply(separator.mock ? mockJobView(job, now()) : job);
+  }
+
+  return async function handle(req: JobsRequest): Promise<JobsResponse> {
+    const [id, action, ...rest] = req.path;
+    if (rest.length || (id !== undefined && !JOB_ID_PATTERN.test(id)) || (action !== undefined && action !== "start")) {
+      return error(404, "not_found");
+    }
+    const allow = id === undefined || action ? "POST" : "GET";
+    if (req.method !== allow) return error(405, "method_not_allowed", {}, { Allow: allow });
+    if (id === undefined) return create(req);
+    return action ? start(id) : status(id);
+  };
+}
+
+/** The path segments after /api/jobs in a request URL. */
+export function jobsPath(url: string | undefined): string[] {
+  const { pathname } = new URL(url || "/", "http://localhost");
+  return pathname.replace(/^\/api\/jobs\/?/, "").split("/").filter(Boolean);
+}
+
+/** The handler as a Node (req, res) function, the shape a Next API route exports. */
+export function nodeJobsHandler(handle: (req: JobsRequest) => Promise<JobsResponse>, { trustProxy = false } = {}) {
+  return async (req: IncomingMessage, res: ServerResponse) => {
+    let result: JobsResponse;
+    try {
+      const { body, tooLarge } = req.method === "POST" ? await readBody(req, MAX_BODY_BYTES) : { body: "", tooLarge: false };
+      result = await handle({ method: req.method, path: jobsPath(req.url), headers: req.headers, body, tooLarge, ip: clientIp(req, trustProxy) });
+    } catch (err) {
+      console.error("[jobs] unexpected:", err);
+      result = error(500, "internal");
+    }
+    res.statusCode = result.status;
+    for (const [name, value] of Object.entries(result.headers)) res.setHeader(name, value);
+    res.end(result.body);
+  };
+}
