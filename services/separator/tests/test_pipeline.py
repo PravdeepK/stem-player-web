@@ -232,6 +232,21 @@ def test_a_replayed_job_is_left_alone(jobs, redis, tmp_path, state):
     assert record(redis) == finished
 
 
+def test_a_job_that_ends_while_hashing_never_reaches_the_gpu(jobs, redis, tmp_path):
+    class EndsMidway(type(jobs)):
+        def running(self, job_id, **changes):
+            if changes.get("stage") == "queued":
+                redis.data[f"job:{job_id}"] = json.dumps({**record(redis), "state": "failed", "code": "internal"})
+            return super().running(job_id, **changes)
+
+    ends = EndsMidway(jobs.url, jobs.token, send=redis.send, clock=jobs.clock)
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    status, response, spawned = call(bucket, ends, tmp_path)
+    assert status == 409 and response["ok"] is False
+    assert spawned == []
+    assert record(redis)["state"] == "failed"
+
+
 def test_a_job_without_a_record_is_refused(jobs, redis, tmp_path):
     redis.data.clear()
     bucket = FakeBucket({upload_key(JOB_ID): SONG})

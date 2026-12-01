@@ -146,7 +146,11 @@ def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir
             mark_failed(jobs, job_id, "internal")
             return 503, error_response("internal", "separation is paused")
 
-        jobs.running(job_id, stage="queued", progress=0)
+        # The record can expire or end while the upload was hashed; then no one
+        # would read the result, so the GPU isn't started.
+        if jobs.running(job_id, stage="queued", progress=0) is False:
+            discard_upload(bucket, job_id)
+            return 409, error_response("internal", "the job ended before it could start")
         spawn(job_id, song_hash)
         return 200, started_response(song_hash)
     except SeparationError as exc:
