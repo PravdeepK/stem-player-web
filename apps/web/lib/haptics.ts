@@ -1,8 +1,9 @@
 // Android buzzes the motor through navigator.vibrate. Safari has no vibrate,
 // but since iOS 18 a switch control (<input type="checkbox" switch>) plays the
-// system haptic tick when it toggles, and clicking its label from script
-// counts. iOS only plays it inside a user gesture (pointerup, click, keydown),
-// so a tap from a timer or an animation frame stays silent there. Desktop
+// system haptic tick when it toggles. Clicking its label from script is
+// reported to count as long as it happens inside a user gesture (pointerup,
+// click, keydown), so a tap from a timer or an animation frame would stay
+// silent there. None of that has been checked on a real iPhone yet. Desktop
 // Safari and Firefox lack vibrate too and toggle the switch, which has no
 // haptic on a desktop. Wherever nothing can be felt, every call quietly does
 // nothing, so callers never branch on whether a tap actually happened.
