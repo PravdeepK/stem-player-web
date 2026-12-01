@@ -66,6 +66,18 @@ describe("modalSeparator", () => {
     await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: slow }).start(REQUEST)).rejects.toThrow(SeparatorTimeout);
   });
 
+  test("a deadline that cuts off the reply body is a timeout too", async () => {
+    const cutOff = vi.fn(async () => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.error(new DOMException("timed out", "TimeoutError"));
+        },
+      });
+      return new Response(body, { status: 200 });
+    });
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: cutOff }).start(REQUEST)).rejects.toThrow(SeparatorTimeout);
+  });
+
   test("throws when the worker is down or answers nonsense", async () => {
     const down = vi.fn(async () => {
       throw new TypeError("fetch failed");

@@ -36,6 +36,8 @@ export class SeparatorError extends Error {
 // whole upload before it replies, and writes the job record itself.
 export class SeparatorTimeout extends Error {}
 
+const isAbort = (err: unknown) => err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError");
+
 const ERROR_CODES: readonly SeparationErrorCode[] = ["too_long", "decode", "model", "write", "timeout", "internal"];
 
 /**
@@ -75,16 +77,22 @@ export function modalSeparator({ url, token, fetch = globalThis.fetch }: { url: 
           signal,
         });
       } catch (err) {
-        if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
-          throw new SeparatorTimeout("separator didn't answer in time");
-        }
+        if (isAbort(err)) throw new SeparatorTimeout("separator didn't answer in time");
         throw new SeparatorError(`separator unreachable: ${err instanceof Error ? err.message : err}`);
+      }
+      // The deadline can land after the headers but before the body. The worker
+      // may have started the job by then, so that's a timeout, not a failure.
+      let body: unknown = null;
+      try {
+        body = await res.json();
+      } catch (err) {
+        if (isAbort(err)) throw new SeparatorTimeout("separator's reply was cut off by the deadline");
       }
       // The status decides. The worker sends every real answer, refusals like
       // too_long included, with a 200. Anything else (a bad token, its kill
       // switch, R2 or Redis down) is an error, even when the body is shaped
       // like a SeparateResponse, and the body only lends it a code.
-      const reply = parseSeparateResponse(await res.json().catch(() => null));
+      const reply = parseSeparateResponse(body);
       if (res.status === 200 && reply) return reply;
       const code = reply && !reply.ok ? reply.code : "internal";
       throw new SeparatorError(`separator answered ${res.status}${reply ? "" : " without a usable reply"}`, res.status, code);
