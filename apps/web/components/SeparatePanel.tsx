@@ -154,9 +154,10 @@ export interface Separation {
  * `open` is the page's openSong, so a separated song, or one already in the
  * cache, loads the same way as every other. `showMenu` opens the menu in case
  * it was closed while the job ran: on a failure, as the desktop did, and when
- * Cloudflare wants the visitor to click.
+ * Cloudflare wants the visitor to click. `onStart` clears the page's own notes
+ * when a job begins, as the desktop's handleSeparate did.
  */
-export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMenu: () => void): Separation {
+export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMenu: () => void, onStart: () => void): Separation {
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<Stage | null>(null);
@@ -216,6 +217,7 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMe
     setStage(null);
     setProgress(0);
     setError("");
+    onStart();
     setStageStart(Date.now());
     setNow(Date.now());
 
@@ -232,7 +234,7 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMe
       setError(res.message);
       showMenu();
     }
-  }, [file, getToken, open, showMenu]);
+  }, [file, getToken, open, showMenu, onStart]);
 
   const elapsedSec = busy && stageStart ? Math.max(0, (now - stageStart) / 1000) : 0;
   const pct = Math.round(progress * 100);

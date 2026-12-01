@@ -95,7 +95,8 @@ export default function Home() {
     setRecents(await stemApi.listRecent());
   }
 
-  const separation = useSeparation(openSong, openMenu);
+  const clearLoadNote = useCallback(() => setLoadNote(""), []);
+  const separation = useSeparation(openSong, openMenu, clearLoadNote);
 
   async function handlePlayDemo() {
     setLoadNote("");
