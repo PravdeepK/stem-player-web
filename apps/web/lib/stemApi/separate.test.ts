@@ -1,7 +1,7 @@
 import { STEM_NAMES, stemKey, type CacheEntry, type JobStatus, type Stage, type StemMap } from "@stem-player-web/core";
 import { describe, expect, test, vi } from "vitest";
 import type { CreateJobResponse, JobResponse } from "./jobs";
-import { POLL_MS, checkSong, contentTypeOf, createSeparate, type SeparateDeps } from "./separate";
+import { POLL_MS, checkFile, contentTypeOf, createSeparate, type SeparateDeps } from "./separate";
 
 const HASH = "0123456789abcdef0123456789abcdef";
 const JOB_ID = "3b241101-e2bb-4255-8caf-4136c566a962";
@@ -55,14 +55,12 @@ function setup(fetch: SeparateDeps["fetch"], overrides: Partial<SeparateDeps> = 
 
 const done = job({ state: "done", stage: "separating", progress: 1, hash: HASH, stems: Object.fromEntries(STEM_NAMES.map((n) => [n, stemKey(HASH, n)])) as StemMap<string> });
 
-describe("checkSong", () => {
-  test("turns away the wrong type, an empty or huge file, and a long song", () => {
-    expect(checkSong(song("notes.txt"), 10)).toMatch(/file type/);
-    expect(checkSong(song("Song.mp3", 0), 10)).toMatch(/empty/);
-    expect(checkSong({ name: "big.wav", type: "", size: 100_000_001 } as File, 10)).toMatch(/100 MB/);
-    expect(checkSong(song("Song.FLAC"), 601)).toMatch(/10 minutes/);
-    expect(checkSong(song("Song.m4a"), 600)).toBeNull();
-    expect(checkSong(song("Song.mp4"), null)).toBeNull();
+describe("checkFile", () => {
+  test("turns away the wrong type and an empty or huge file", () => {
+    expect(checkFile(song("notes.txt"))).toMatch(/file type/);
+    expect(checkFile(song("Song.mp3", 0))).toMatch(/empty/);
+    expect(checkFile({ name: "big.wav", type: "", size: 100_000_001 })).toMatch(/100 MB/);
+    expect(checkFile(song("Song.FLAC"))).toBeNull();
   });
 });
 
@@ -125,9 +123,26 @@ describe("separate", () => {
 
   test("checks the song before sending anything", async () => {
     const { fetch } = server({ ok: true, cached: true, stems: stemUrls }, { ok: true, job: done });
-    const { api } = setup(fetch, { songSeconds: async () => 900 });
+    const { api } = setup(fetch, { songSeconds: async () => 601 });
     expect(await api.separate(song(), "htdemucs", "t")).toEqual({ ok: false, message: "Songs can be up to 10 minutes long." });
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  test("turns away a huge file without reading a byte of it", async () => {
+    const { fetch } = server({ ok: true, cached: true, stems: stemUrls }, { ok: true, job: done });
+    const songSeconds = vi.fn(async () => 10);
+    const cacheId = vi.fn(async () => null);
+    const { api } = setup(fetch, { songSeconds, cacheId });
+    const huge = { name: "video.mp4", type: "video/mp4", size: 4_000_000_000, arrayBuffer: () => Promise.reject(new Error("read")) } as unknown as File;
+    expect(await api.separate(huge, "htdemucs", "t")).toEqual({ ok: false, message: "Songs can be up to 100 MB." });
+    expect(songSeconds).not.toHaveBeenCalled();
+    expect(cacheId).not.toHaveBeenCalled();
+  });
+
+  test("a length that can't be read lets the song through", async () => {
+    const { fetch } = server({ ok: true, cached: true, stems: stemUrls }, { ok: true, job: done });
+    const { api } = setup(fetch, { songSeconds: () => Promise.reject(new DOMException("no", "NotReadableError")) });
+    expect((await api.separate(song(), "htdemucs", "t")).ok).toBe(true);
   });
 
   test("passes on the API's own message", async () => {

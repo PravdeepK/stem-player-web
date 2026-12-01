@@ -4,7 +4,6 @@ import {
   MAX_UPLOAD_BYTES,
   STEM_NAMES,
   UPLOAD_CONTENT_TYPES,
-  probeSeconds,
   type CacheEntry,
   type JobStatus,
   type ModelId,
@@ -83,12 +82,15 @@ export function contentTypeOf(file: Pick<File, "name" | "type">): UploadContentT
   return (UPLOAD_CONTENT_TYPES as readonly string[]).includes(own) ? (own as UploadContentType) : fromExtension;
 }
 
-/** The checks that can be made before anything is sent, or null when the song passes. */
-export function checkSong(file: File, seconds: number | null): string | null {
+/**
+ * The checks that need none of the file's bytes, or null when it passes. They
+ * come first, so a 4 GB video picked by mistake is turned away by its size
+ * rather than read into memory.
+ */
+export function checkFile(file: Pick<File, "name" | "type" | "size">): string | null {
   if (!contentTypeOf(file)) return "That file type isn't supported. Use mp3, wav, flac, m4a or mp4.";
   if (file.size === 0) return "That file is empty.";
   if (file.size > MAX_UPLOAD_BYTES) return `Songs can be up to ${MAX_UPLOAD_BYTES / 1_000_000} MB.`;
-  if (seconds !== null && seconds > MAX_SONG_SECONDS) return ERROR_MESSAGES.too_long;
   return null;
 }
 
@@ -169,9 +171,17 @@ export function createSeparate(deps: SeparateDeps) {
   }
 
   async function separate(file: File, model: ModelId, turnstileToken: string): Promise<Result<{ entry: CacheEntry }>> {
-    const problem = checkSong(file, await deps.songSeconds(file));
+    const problem = checkFile(file);
     if (problem) return { ok: false, message: problem };
     const contentType = contentTypeOf(file)!;
+    // A length that can't be read lets the song through; the worker checks it.
+    let seconds: number | null = null;
+    try {
+      seconds = await deps.songSeconds(file);
+    } catch (err) {
+      console.warn("[separate] couldn't read the song's length:", err);
+    }
+    if (seconds !== null && seconds > MAX_SONG_SECONDS) return { ok: false, message: ERROR_MESSAGES.too_long };
 
     currentStage = null;
     setStage("uploading");
@@ -249,14 +259,11 @@ function xhrUpload(url: string, file: File, contentType: string, onProgress: (va
   });
 }
 
-// probeSeconds reads WAV and MP4 headers exactly. For mp3 and FLAC an <audio>
-// element reads the header without decoding the audio. A song neither can
-// measure goes through, and the worker checks its length before separating.
-async function readSongSeconds(file: File): Promise<number | null> {
-  return probeSeconds(await file.arrayBuffer()) ?? mediaSeconds(file);
-}
-
-function mediaSeconds(file: File): Promise<number | null> {
+// An <audio> element on an object URL reads only as much of the file as it
+// needs for the header, for every type here. core's probeSeconds wants the
+// whole file in memory (it trusts the bytes present for a WAV's length, and an
+// MP4's moov can sit at the end), so it isn't used for songs this size.
+function readSongSeconds(file: File): Promise<number | null> {
   return new Promise((resolve) => {
     const audio = document.createElement("audio");
     const url = URL.createObjectURL(file);
