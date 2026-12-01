@@ -1,4 +1,4 @@
-import type { CacheEntry, ModelId, Stage } from "@stem-player-web/core";
+import type { CacheEntry, ModelId, Result, Stage } from "@stem-player-web/core";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { stemApi } from "../lib/stemApi";
 import { TURNSTILE_ACTION } from "../lib/stemApi/jobs";
@@ -14,8 +14,8 @@ const SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
 
 // The bar's label for each stage. Before the first one the song is being
 // checked and the bot check run, which reads the same as the worker starting.
-const STAGE_LABELS: Record<Stage | "ready", string> = {
-  ready: "Getting ready…",
+const STAGE_LABELS: Record<Stage | "preparing", string> = {
+  preparing: "Getting ready…",
   uploading: "Uploading…",
   queued: "Waiting in line…",
   starting: "Getting ready…",
@@ -53,9 +53,9 @@ export function timing(elapsedSec: number, progress: number) {
 
 type TokenResult = { ok: true; token: string } | { ok: false; message: string };
 
-// The feedback form's options. The widget renders on the first separation and is reset after each token,
-// since a token is good once. It only shows itself when Cloudflare wants an
-// interaction.
+// The widget takes the same options as the feedback form's. It renders on the
+// first separation and is reset after each token, since a token is good once.
+// It only shows itself when Cloudflare wants an interaction.
 function useTurnstile(container: RefObject<HTMLDivElement | null>, onChallenge: () => void) {
   const widget = useRef<{ api: Turnstile; id: string } | null>(null);
   const pending = useRef<((result: TokenResult) => void) | null>(null);
@@ -225,12 +225,12 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMe
     // doesn't spend a bot check. separate() checks the file again.
     const problem = startProblem(file, SITE_KEY);
     const token: TokenResult = problem ? { ok: false, message: problem } : await getToken();
-    const res = token.ok ? await stemApi.separate(file, MODEL, token.token) : token;
+    const res: Result<{ entry: CacheEntry }> = token.ok ? await stemApi.separate(file, MODEL, token.token) : token;
     running.current = false;
     setBusy(false);
     if (res.ok) {
       await open(res.entry);
-    } else if (!("canceled" in res)) {
+    } else if (!res.canceled) {
       setError(res.message);
       showMenu();
     }
@@ -239,7 +239,7 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMe
   const elapsedSec = busy && stageStart ? Math.max(0, (now - stageStart) / 1000) : 0;
   const pct = Math.round(progress * 100);
   let activity = "";
-  if (busy) activity = `${stage === "separating" && file ? `Separating “${file.name}”…` : STAGE_LABELS[stage ?? "ready"]} ${pct}%`;
+  if (busy) activity = `${stage === "separating" && file ? `Separating “${file.name}”…` : STAGE_LABELS[stage ?? "preparing"]} ${pct}%`;
 
   return { file, busy, checking, stage, progress, error, elapsedSec, activity, widgetRef, challenge, choose, start };
 }
@@ -273,7 +273,7 @@ export default function SeparatePanel({ separation, disabled }: SeparatePanelPro
       {busy ? (
         <div className="progress" role="status">
           <div className="progress-line">
-            <span>{STAGE_LABELS[stage ?? "ready"]}</span>
+            <span>{STAGE_LABELS[stage ?? "preparing"]}</span>
             <span className="dim">{pct}%</span>
           </div>
           <div className="bar">
