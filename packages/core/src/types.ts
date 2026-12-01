@@ -106,7 +106,7 @@ export type SeparationEvent =
   | { type: "done"; stems: StemMap<string> }
   | { type: "error"; code: SeparationErrorCode; message: string };
 
-// The API's call to the worker, with the shared secret as a Bearer token.
+// The API's call to the worker, with the shared secret in an X-Separator-Token header.
 export interface SeparateRequest {
   jobId: string;
   uploadKey: string;

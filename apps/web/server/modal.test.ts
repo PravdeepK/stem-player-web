@@ -32,7 +32,7 @@ describe("modalSeparator", () => {
     await expect(separator.start(REQUEST)).resolves.toEqual({ ok: true, hash: HASH, cached: false });
     const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe("https://worker.test/separate");
-    expect(init.headers).toMatchObject({ Authorization: "Bearer s3cret", "Modal-Key": "wk-1", "Modal-Secret": "ws-1" });
+    expect(init.headers).toEqual({ "Modal-Key": "wk-1", "Modal-Secret": "ws-1", "X-Separator-Token": "s3cret", "Content-Type": "application/json" });
     expect(JSON.parse(init.body as string)).toEqual(REQUEST);
   });
 

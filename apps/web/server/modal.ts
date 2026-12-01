@@ -81,10 +81,12 @@ export function modalSeparator({ url, token, proxyKey, proxySecret, fetch = glob
       try {
         res = await fetch(url, {
           method: "POST",
+          // The shared secret has its own header, since Modal's proxy auth
+          // reads Authorization too. No Authorization header is sent.
           headers: {
-            Authorization: `Bearer ${token}`,
             "Modal-Key": proxyKey,
             "Modal-Secret": proxySecret,
+            "X-Separator-Token": token,
             "Content-Type": "application/json",
           },
           body: JSON.stringify(request),
