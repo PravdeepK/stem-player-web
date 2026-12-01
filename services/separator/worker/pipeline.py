@@ -143,6 +143,7 @@ def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir
         # R2 or Redis itself failing. The record may not be writable either,
         # so the API marks the job failed when it sees the 500.
         traceback.print_exc()
+        discard_upload(bucket, job_id)
         return 500, error_response("internal", "the worker couldn't start the job")
 
 

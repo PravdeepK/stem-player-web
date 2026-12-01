@@ -256,8 +256,10 @@ def test_storage_outage_is_a_500(jobs, tmp_path):
         def exists(self, key):
             raise ConnectionError("r2 is down")
 
-    status, response, spawned = call(Down({upload_key(JOB_ID): SONG}), jobs, tmp_path)
+    bucket = Down({upload_key(JOB_ID): SONG})
+    status, response, spawned = call(bucket, jobs, tmp_path)
     assert status == 500 and response["ok"] is False and spawned == []
+    assert bucket.deleted == [upload_key(JOB_ID)]
 
 
 # --- separate.py as a subprocess ----------------------------------------------
