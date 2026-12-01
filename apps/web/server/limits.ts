@@ -198,8 +198,9 @@ export type SeparatorTarget = { mock: true } | { mock: false; url: string; token
  * proxy key and secret Modal issued, sent as Modal-Key and Modal-Secret.
  *
  * Null means production is missing its settings, or they're unsafe: no
- * token, a short token, no proxy key or secret, or a URL that isn't https. That's a refusal, not a
- * reason to use the mock, which would hand real visitors fake stems.
+ * token, a short token, no proxy key or secret, or a URL that isn't https.
+ * That's a refusal, not a reason to use the mock, which would hand real
+ * visitors fake stems.
  */
 export function separatorFromEnv(env: Record<string, string | undefined>): SeparatorTarget | null {
   if (env.VERCEL_ENV !== "production") return { mock: true };
