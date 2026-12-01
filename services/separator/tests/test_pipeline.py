@@ -284,6 +284,39 @@ def test_subprocess_timeout_kills_it(tmp_path):
     assert time.monotonic() - started < 10
 
 
+def test_subprocess_is_killed_when_handling_an_event_fails(tmp_path):
+    pid_file = tmp_path / "pid"
+    cmd = script(tmp_path, f"""
+        import json, os, time
+        open({str(pid_file)!r}, "w").write(str(os.getpid()))
+        print(json.dumps({{"type": "progress", "value": 0.1}}), flush=True)
+        time.sleep(30)
+    """)
+
+    def on_event(_event):
+        raise ConnectionError("upstash blip")
+
+    with pytest.raises(ConnectionError):
+        pipeline.run_separate_py(cmd, on_event, timeout=30)
+    pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_progress_survives_a_redis_blip(jobs, redis, tmp_path):
+    class Blip(type(jobs)):
+        def running(self, job_id, **changes):
+            if "progress" in changes and changes.get("stage") is None:
+                raise ConnectionError("upstash blip")
+            return super().running(job_id, **changes)
+
+    blip = Blip(jobs.url, jobs.token, send=redis.send, clock=jobs.clock)
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    events = [{"type": "stage", "value": "separating"}, {"type": "progress", "value": 0.5}]
+    assert separate_song(bucket, blip, tmp_path, separate=fake_separate(events)) == stem_keys(HASH)
+    assert record(redis)["state"] == "done"
+
+
 def test_separate_py_rejects_other_models(tmp_path):
     song = tmp_path / "song.wav"
     song.write_bytes(b"")

@@ -132,7 +132,11 @@ def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir
 
 
 class Progress:
-    """Writes progress to the job record, at most every PROGRESS_INTERVAL."""
+    """Writes progress to the job record, at most every PROGRESS_INTERVAL.
+
+    A failed write is only logged: a Redis blip shouldn't throw away a GPU run
+    that's going fine, and the final done or failed write still has to land.
+    """
 
     def __init__(self, jobs, job_id, clock=time.monotonic):
         self.jobs = jobs
@@ -140,15 +144,22 @@ class Progress:
         self.clock = clock
         self.last = None
 
+    def write(self, **changes):
+        try:
+            return self.jobs.running(self.job_id, **changes)
+        except Exception:
+            traceback.print_exc()
+            return None
+
     def stage(self, stage):
-        self.jobs.running(self.job_id, stage=stage, progress=0)
         self.last = self.clock()
+        return self.write(stage=stage, progress=0)
 
     def value(self, value, force=False):
         now = self.clock()
         if force or self.last is None or now - self.last >= PROGRESS_INTERVAL:
-            self.jobs.running(self.job_id, progress=round(value, 4))
             self.last = now
+            self.write(progress=round(value, 4))
 
 
 def run_separate_py(cmd, on_event, timeout):
@@ -187,9 +198,13 @@ def run_separate_py(cmd, on_event, timeout):
                 on_event(event)
         proc.wait(timeout=max(1, deadline - time.monotonic()))
     except (queue.Empty, subprocess.TimeoutExpired) as exc:
-        proc.kill()
-        proc.wait()
         raise SeparationError("timeout", "separation took too long") from exc
+    finally:
+        # On any way out, a child left running would hold the GPU's memory in
+        # a container the next job reuses.
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
     if error:
         code = error.get("code") or "internal"
