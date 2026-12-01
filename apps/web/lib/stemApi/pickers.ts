@@ -1,4 +1,4 @@
-import type { Result, StemMap } from "@stem-player-web/core";
+import { UPLOAD_CONTENT_TYPES, UPLOAD_EXTENSIONS, type Result, type StemMap } from "@stem-player-web/core";
 import { FOLDER_MESSAGE, matchStems, resolvePicked } from "./stems";
 
 // Chromium only, so it isn't in TypeScript's DOM types.
@@ -22,8 +22,9 @@ const CANCELED = { ok: false, canceled: true } as const;
 
 export const isAbort = (err: unknown) => err instanceof DOMException && err.name === "AbortError";
 
-// The same formats the desktop's file dialog allowed.
-const SONG_TYPES = ".mp3,.wav,.flac,.m4a,.mp4,audio/mpeg,audio/wav,audio/flac,audio/mp4,video/mp4";
+// The same formats the desktop's file dialog allowed, which are the ones the
+// separation API takes.
+const SONG_TYPES = [...UPLOAD_EXTENSIONS.map((ext) => `.${ext}`), ...UPLOAD_CONTENT_TYPES].join(",");
 
 /** Opens a file input and resolves to what was picked, or null on cancel. */
 function chooseFiles(setup: (input: HTMLInputElement) => void): Promise<File[] | null> {

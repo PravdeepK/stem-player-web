@@ -186,7 +186,7 @@ export async function isSeparationPaused(redis: Redis, signal?: AbortSignal): Pr
 // Long enough that guessing it is hopeless. `openssl rand -hex 32` gives 64.
 export const MIN_SEPARATOR_TOKEN_LENGTH = 32;
 
-export type SeparatorTarget = { mock: true } | { mock: false; url: string; token: string };
+export type SeparatorTarget = { mock: true } | { mock: false; url: string; token: string; proxyKey: string; proxySecret: string };
 
 /**
  * Where separation jobs go. Only a production deploy gets the real worker.
@@ -194,14 +194,21 @@ export type SeparatorTarget = { mock: true } | { mock: false; url: string; token
  * SEPARATOR_URL leaks into their env, because their code hasn't been merged
  * yet and the worker spends real money.
  *
+ * The endpoint also sits behind Modal's proxy auth, so production needs the
+ * proxy key and secret Modal issued, sent as Modal-Key and Modal-Secret.
+ *
  * Null means production is missing its settings, or they're unsafe: no
- * token, a short token, or a URL that isn't https. That's a refusal, not a
- * reason to use the mock, which would hand real visitors fake stems.
+ * token, a short token, no proxy key or secret, or a URL that isn't https.
+ * That's a refusal, not a reason to use the mock, which would hand real
+ * visitors fake stems.
  */
 export function separatorFromEnv(env: Record<string, string | undefined>): SeparatorTarget | null {
   if (env.VERCEL_ENV !== "production") return { mock: true };
   const { SEPARATOR_URL: url, SEPARATOR_TOKEN: token } = env;
+  const proxyKey = env.SEPARATOR_PROXY_KEY?.trim();
+  const proxySecret = env.SEPARATOR_PROXY_SECRET?.trim();
   if (!url || !token || token.length < MIN_SEPARATOR_TOKEN_LENGTH) return null;
+  if (!proxyKey || !proxySecret) return null;
   if (!URL.canParse(url) || new URL(url).protocol !== "https:") return null;
-  return { mock: false, url, token };
+  return { mock: false, url, token, proxyKey, proxySecret };
 }

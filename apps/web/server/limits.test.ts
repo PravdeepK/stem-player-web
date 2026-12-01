@@ -166,10 +166,16 @@ describe("upstash errors", () => {
 
 describe("separator target", () => {
   const token = "a".repeat(64);
-  const real = { VERCEL_ENV: "production", SEPARATOR_URL: "https://worker.modal.run", SEPARATOR_TOKEN: token };
+  const real = {
+    VERCEL_ENV: "production",
+    SEPARATOR_URL: "https://worker.modal.run",
+    SEPARATOR_TOKEN: token,
+    SEPARATOR_PROXY_KEY: "wk-proxy",
+    SEPARATOR_PROXY_SECRET: "ws-proxy",
+  };
 
   test("production gets the real worker", () => {
-    expect(separatorFromEnv(real)).toEqual({ mock: false, url: "https://worker.modal.run", token });
+    expect(separatorFromEnv(real)).toEqual({ mock: false, url: "https://worker.modal.run", token, proxyKey: "wk-proxy", proxySecret: "ws-proxy" });
   });
 
   test.each([["preview"], ["development"], [undefined]])("VERCEL_ENV %s gets the mock, even with the real settings", (env) => {
@@ -180,6 +186,8 @@ describe("separator target", () => {
     ["no URL", { SEPARATOR_URL: undefined }],
     ["no token", { SEPARATOR_TOKEN: "" }],
     ["a short token", { SEPARATOR_TOKEN: "a".repeat(MIN_SEPARATOR_TOKEN_LENGTH - 1) }],
+    ["no proxy key", { SEPARATOR_PROXY_KEY: undefined }],
+    ["a blank proxy secret", { SEPARATOR_PROXY_SECRET: " " }],
     ["a plain http URL", { SEPARATOR_URL: "http://worker.modal.run" }],
     ["a URL that doesn't parse", { SEPARATOR_URL: "worker.modal.run" }],
   ])("production with %s gets nothing rather than the mock", (_case, override) => {
