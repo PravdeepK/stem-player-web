@@ -5,6 +5,7 @@ import {
   DEFAULT_DOUBLE_CLICK_MS,
   HOLD_MS,
   createGrooveGestures,
+  tapSlopPx,
   type StemMap,
   type StemName,
 } from "@stem-player-web/core";
@@ -38,7 +39,6 @@ const FOV = 26;
 // Half the frame height, in metres, kept clear around the 70 mm body.
 const FRAME_RADIUS = 0.048;
 
-const TAP_SLOP_PX = 5;
 const TURN_RAD_PER_PX = 0.009;
 // How far along a groove counts as its outer end, where a hold solos the stem.
 const SOLO_ZONE_START = 0.6;
@@ -109,6 +109,9 @@ interface Gesture {
   id: number;
   x: number;
   y: number;
+  // Fixed when the press starts, so a tap on a button, a groove or the
+  // background all judge movement the same way for that pointer.
+  slop: number;
   lastX: number;
   lastY: number;
   moved: boolean;
@@ -454,6 +457,7 @@ export async function createDeviceScene(
       id: e.pointerId,
       x: e.clientX,
       y: e.clientY,
+      slop: tapSlopPx(e.pointerType),
       lastX: e.clientX,
       lastY: e.clientY,
       moved: false,
@@ -506,7 +510,7 @@ export async function createDeviceScene(
     if (g.holding) return;
 
     if (!g.moved) {
-      if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < TAP_SLOP_PX) return;
+      if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < g.slop) return;
       g.moved = true;
       clearTimeout(g.holdTimer);
       if (g.arm) grooves.drag();
