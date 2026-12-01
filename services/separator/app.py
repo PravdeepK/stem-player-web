@@ -14,7 +14,7 @@ import time
 
 import modal
 
-from worker.pipeline import handle_separate, run_separation
+from worker.pipeline import authorize, handle_separate, run_separation
 
 APP_NAME = "stems-separator"
 SECRET_NAME = "stems-separator"
@@ -115,18 +115,26 @@ def separate_song(job_id: str, song_hash: str):
 # one warm. The Bearer token is checked again inside.
 @modal.fastapi_endpoint(method="POST", requires_proxy_auth=True)
 async def separate(request: fastapi.Request):
+    # The token is checked before the body is read, so a caller without it
+    # can't make the container parse anything.
+    authorization = request.headers.get("authorization")
+    secret = os.environ.get("SEPARATOR_TOKEN", "")
+    refusal = authorize(authorization, secret)
+    if refusal:
+        status, payload = refusal
+        return JSONResponse(payload, status_code=status)
+
     try:
         body = await request.json()
     except ValueError:
         body = None
-    authorization = request.headers.get("authorization")
 
     def work():
         with tempfile.TemporaryDirectory() as workdir:
             return handle_separate(
                 body,
                 authorization,
-                secret=os.environ["SEPARATOR_TOKEN"],
+                secret=secret,
                 bucket=bucket(),
                 jobs=jobs(),
                 spawn=separate_song.spawn,

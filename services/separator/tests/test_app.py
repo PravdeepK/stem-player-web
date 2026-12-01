@@ -67,6 +67,12 @@ def test_endpoint_needs_modal_proxy_auth():
     raise AssertionError("no separate endpoint")
 
 
+def test_endpoint_checks_the_token_before_reading_the_body():
+    source = (HERE / "app.py").read_text()
+    endpoint = source[source.index("async def separate("):]
+    assert endpoint.index("authorize(") < endpoint.index("request.json()")
+
+
 def test_both_need_the_secret():
     assert settings("separate")["secrets"] == "secrets"
     assert settings("separate_song")["secrets"] == "secrets"

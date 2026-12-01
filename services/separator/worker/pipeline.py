@@ -51,6 +51,19 @@ def check_token(header, secret):
     return hmac.compare_digest(header[len("Bearer "):].encode(), secret.encode())
 
 
+def authorize(header, secret):
+    """None when the caller may go on, otherwise the (status, response) to send.
+
+    A missing secret is the worker's misconfiguration rather than the caller's
+    mistake, so it's a 500, but it still lets nobody in.
+    """
+    if not secret:
+        return 500, error_response("internal", "the worker has no token configured")
+    if not check_token(header, secret):
+        return 401, error_response("internal", "unauthorized")
+    return None
+
+
 def parse_request(body):
     """The job id from a SeparateRequest, or an error message."""
     if not isinstance(body, dict):
@@ -96,8 +109,9 @@ def mark_failed(jobs, job_id, code):
 
 def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir, run=subprocess.run):
     """The endpoint: (HTTP status, SeparateResponse)."""
-    if not check_token(authorization, secret):
-        return 401, error_response("internal", "unauthorized")
+    refusal = authorize(authorization, secret)
+    if refusal:
+        return refusal
     job_id, problem = parse_request(body)
     if problem:
         return 400, error_response("internal", problem)

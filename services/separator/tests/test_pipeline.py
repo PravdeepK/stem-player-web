@@ -74,6 +74,14 @@ def test_token(header, ok):
     assert pipeline.check_token(header, SECRET) is ok
 
 
+def test_authorize():
+    assert pipeline.authorize(f"Bearer {SECRET}", SECRET) is None
+    status, response = pipeline.authorize("Bearer nope", SECRET)
+    assert status == 401 and response["ok"] is False and response["code"] == "internal"
+    status, response = pipeline.authorize(f"Bearer {SECRET}", "")
+    assert status == 500 and response["ok"] is False
+
+
 def test_no_secret_configured_lets_nobody_in():
     assert pipeline.check_token("Bearer ", "") is False
     assert pipeline.check_token("Bearer anything", None) is False
