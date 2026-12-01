@@ -42,13 +42,15 @@ export function loadTurnstile(): Promise<Turnstile> {
     const script = document.createElement("script");
     script.src = TURNSTILE_SCRIPT_URL;
     script.async = true;
-    script.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("the script loaded without window.turnstile")));
-    // A failed load can be tried again on the next submit or separation.
-    script.onerror = () => {
+    // A failed load can be tried again on the next submit or separation,
+    // including one a blocker answered with an empty script.
+    const fail = (reason: string) => {
       loading = null;
       script.remove();
-      reject(new Error("the script didn't load"));
+      reject(new Error(reason));
     };
+    script.onload = () => (window.turnstile ? resolve(window.turnstile) : fail("the script loaded without window.turnstile"));
+    script.onerror = () => fail("the script didn't load");
     document.head.append(script);
   });
   return loading;
