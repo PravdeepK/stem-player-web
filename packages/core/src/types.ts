@@ -179,14 +179,17 @@ export const SEPARATION_PAUSED_KEY = "separation:paused";
 // --- limits ----------------------------------------------------------------
 // The browser checks these before it uploads anything, the API checks them
 // again before it signs an upload or starts a job, and the worker checks the
-// length a third time before it loads the model. Raise one on purpose and redo
-// the cost sums; never raise one to get past a bug.
+// length a third time before it loads the model. The monthly cost sums assume
+// these exact values, so changing one changes the worst-case bill too.
 
 // Decimal MB, like the memory budget. A 10-minute CD-quality WAV is about
 // 106 MB, so the longest WAVs have to come in as FLAC or mp3.
 export const MAX_UPLOAD_BYTES = 100_000_000;
-// Ten minutes. The GPU timeout is sized for this, and phones already play
-// songs this long in mono.
+// Ten minutes, for the GPU's sake. GPU time grows with song length, and the
+// 5-minute job timeout has to cover the longest song plus a cold start: a job
+// that hits it is paid for and returns nothing. It also caps the cost of one
+// job, which the 50-a-day limit multiplies. Phones aren't the reason, since
+// the touch memory budget plays songs up to about 15 minutes in mono.
 export const MAX_SONG_SECONDS = 600;
 // How long a signed upload URL stays valid. Five minutes is enough to start a
 // 100 MB upload, and a leaked URL is useless soon after.
