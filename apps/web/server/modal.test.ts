@@ -1,6 +1,6 @@
 import { HASH_PATTERN, STEM_NAMES, stemKey, type JobStatus } from "@stem-player-web/core";
 import { describe, expect, test, vi } from "vitest";
-import { SeparatorError, mockHash, mockJobView, modalSeparator, parseSeparateResponse, separatorFromEnv } from "./modal";
+import { SeparatorError, SeparatorTimeout, mockHash, mockJobView, modalSeparator, parseSeparateResponse, separatorFromEnv } from "./modal";
 
 const HASH = "0123456789abcdef0123456789abcdef";
 const STEMS = Object.fromEntries(STEM_NAMES.map((name) => [name, stemKey(HASH, name)]));
@@ -39,6 +39,20 @@ describe("modalSeparator", () => {
   test("passes on a refusal sent with an error status", async () => {
     const fetch = vi.fn(async () => Response.json({ ok: false, code: "decode", message: "not audio" }, { status: 422 }));
     await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch }).start(REQUEST)).resolves.toMatchObject({ ok: false, code: "decode" });
+  });
+
+  test("keeps the status of a bare error, such as the worker's kill switch", async () => {
+    const paused = vi.fn(async () => Response.json({ detail: "paused" }, { status: 503 }));
+    const err = await modalSeparator({ url: "https://worker.test", token: "t", fetch: paused }).start(REQUEST).catch((e) => e);
+    expect(err).toBeInstanceOf(SeparatorError);
+    expect(err.status).toBe(503);
+  });
+
+  test("tells a timeout apart from a failure", async () => {
+    const slow = vi.fn(async () => {
+      throw new DOMException("timed out", "TimeoutError");
+    });
+    await expect(modalSeparator({ url: "https://worker.test", token: "t", fetch: slow }).start(REQUEST)).rejects.toThrow(SeparatorTimeout);
   });
 
   test("throws when the worker is down or answers nonsense", async () => {

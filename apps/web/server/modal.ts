@@ -20,7 +20,19 @@ export interface Separator {
   start(request: SeparateRequest, signal?: AbortSignal): Promise<SeparateResponse>;
 }
 
-export class SeparatorError extends Error {}
+// `status` is the worker's HTTP status, or null when it couldn't be reached.
+export class SeparatorError extends Error {
+  constructor(
+    message: string,
+    readonly status: number | null = null,
+  ) {
+    super(message);
+  }
+}
+
+// The worker didn't answer in time. It may well have the job: it hashes the
+// whole upload before it replies, and writes the job record itself.
+export class SeparatorTimeout extends Error {}
 
 const ERROR_CODES: readonly SeparationErrorCode[] = ["too_long", "decode", "model", "write", "timeout", "internal"];
 
@@ -61,13 +73,17 @@ export function modalSeparator({ url, token, fetch = globalThis.fetch }: { url: 
           signal,
         });
       } catch (err) {
+        if (err instanceof DOMException && (err.name === "TimeoutError" || err.name === "AbortError")) {
+          throw new SeparatorTimeout("separator didn't answer in time");
+        }
         throw new SeparatorError(`separator unreachable: ${err instanceof Error ? err.message : err}`);
       }
-      // A refusal comes back as a SeparateResponse with an error status, so the
-      // body is read either way.
+      // A refusal can come back as a SeparateResponse with an error status, so
+      // the body is read either way. Any other non-200 (a bad token, the kill
+      // switch, R2 or Redis down) is an error the API records.
       const reply = parseSeparateResponse(await res.json().catch(() => null));
-      if (!reply) throw new SeparatorError(`separator answered ${res.status} without a usable reply`);
-      return reply;
+      if (reply && (res.ok || !reply.ok)) return reply;
+      throw new SeparatorError(`separator answered ${res.status} without a usable reply`, res.status);
     },
   };
 }
