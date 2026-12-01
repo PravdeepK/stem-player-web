@@ -15,7 +15,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 
 from . import audio, r2
-from .jobs import TERMINAL_STATES
+from .jobs import TERMINAL_STATES, WRITE_WORST
 from .contract import (
     ERROR_CODES,
     JOB_ID_PATTERN,
@@ -300,7 +300,10 @@ def run_separation(job_id, expected_hash, *, bucket, jobs, workdir, deadline, de
         # Each step below only starts if its worst case still fits before the
         # deadline, so the job always ends in a state the page can see.
         m4as = {stem: os.path.join(out_dir, f"{stem}.m4a") for stem in STEM_NAMES}
-        encode_timeout = deadline - clock() - r2.CALL_WORST
+        # The done write needs its time too, so the last upload can't finish
+        # right at the deadline and leave nothing for it.
+        after_upload = r2.CALL_WORST + WRITE_WORST
+        encode_timeout = deadline - clock() - after_upload
         with ThreadPoolExecutor(len(STEM_NAMES)) as pool:
             encodes = [pool.submit(audio.encode_stem, wavs[stem], m4as[stem], run=run, timeout=encode_timeout)
                        for stem in STEM_NAMES]
@@ -309,7 +312,7 @@ def run_separation(job_id, expected_hash, *, bucket, jobs, workdir, deadline, de
 
         keys = stem_keys(song_hash)
         for index, stem in enumerate(STEM_NAMES):
-            if deadline - clock() < r2.CALL_WORST:
+            if deadline - clock() < after_upload:
                 raise SeparationError("timeout", "no time left to store the stems")
             m4a_path = m4as[stem]
             try:

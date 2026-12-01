@@ -11,7 +11,13 @@ import urllib.request
 from .contract import SEPARATION_PAUSED_KEY, job_key, job_status, now_ms
 
 
-def post_json(url, token, payload, timeout=10):
+# Seconds one Upstash command may take. A record write is a GET and a SET, so
+# WRITE_WORST is what the GPU function keeps back for its last one.
+COMMAND_TIMEOUT = 5
+WRITE_WORST = 2 * COMMAND_TIMEOUT
+
+
+def post_json(url, token, payload, timeout=COMMAND_TIMEOUT):
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),

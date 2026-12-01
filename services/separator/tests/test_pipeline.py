@@ -442,7 +442,7 @@ def test_encodes_get_only_the_time_left(jobs, redis, tmp_path):
     bucket = FakeBucket({upload_key(JOB_ID): SONG})
     separate_song(bucket, jobs, tmp_path, tools=tools, clock=clock, deadline=150,
                   separate=fake_separate(then=clock.advance(100)))
-    assert tools.encode_timeouts == [150 - 100 - pipeline.r2.CALL_WORST] * 4
+    assert tools.encode_timeouts == [150 - 100 - pipeline.r2.CALL_WORST - pipeline.WRITE_WORST] * 4
     assert record(redis)["state"] == "done"
 
 
@@ -477,7 +477,8 @@ def test_slow_uploads_stop_before_the_deadline(jobs, redis, tmp_path):
     bucket = SlowBucket({upload_key(JOB_ID): SONG})
     separate_song(bucket, jobs, tmp_path, clock=clock, deadline=150,
                   separate=fake_separate(then=clock.advance(60)))
-    # 90 s left and 25 s per upload: the fourth would start with 15 s left.
+    # 90 s left and 25 s per upload: the fourth would start with 15 s left,
+    # under one upload plus the done write.
     assert len(bucket.puts) == 3
     assert clock.now <= 150
     assert record(redis)["code"] == "timeout"

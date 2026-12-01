@@ -59,6 +59,16 @@ def test_an_expired_record_stays_gone(jobs, redis):
     assert [call[0] for call in redis.calls] == ["GET"]
 
 
+def test_the_last_write_fits_the_margin():
+    import inspect
+
+    from worker import jobs as jobs_module
+
+    assert inspect.signature(jobs_module.post_json).parameters["timeout"].default == jobs_module.COMMAND_TIMEOUT
+    # The failed write after a missed done write has to fit app.py's 20 s margin.
+    assert jobs_module.WRITE_WORST <= 10
+
+
 def test_redis_errors_surface():
     store = JobStore("https://redis.test", "t", send=lambda *_: {"error": "WRONGPASS"})
     with pytest.raises(RedisError, match="WRONGPASS"):

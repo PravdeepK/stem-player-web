@@ -24,7 +24,9 @@ MODEL_CACHE = "/models"
 
 GPU_TIMEOUT = 300
 # Seconds before Modal's timeout when the worker gives up on its own, so it
-# still has time to mark the job failed.
+# still has time to mark the job failed. The done write is budgeted inside the
+# deadline, so this margin is only ever spent on a failed write (two Upstash
+# commands of at most 5 s each).
 TIMEOUT_MARGIN = 20
 
 BAKE_MODEL = "python -c \"from demucs.hf import get_hf_model; get_hf_model('htdemucs')\""
