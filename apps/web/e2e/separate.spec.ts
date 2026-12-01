@@ -52,8 +52,9 @@ test.beforeEach(async ({ page }) => {
 });
 
 // Counts requests for Cloudflare's script and answers them with a stub that
-// records the widget's action and passes at once.
-async function stubTurnstile(page: Page) {
+// records the widget's options and passes at once. With `pass: false` it
+// waits for the test to call the callbacks itself.
+async function stubTurnstile(page: Page, { pass = true } = {}) {
   const calls = { count: 0 };
   await page.route(TURNSTILE_SCRIPT, (route) => {
     calls.count++;
@@ -61,7 +62,7 @@ async function stubTurnstile(page: Page) {
       contentType: "text/javascript",
       body: `window.turnstile = {
         render(el, opts) { window.__turnstile = opts; return "stub"; },
-        execute() { setTimeout(() => window.__turnstile.callback("XXXX.DUMMY.TOKEN.XXXX"), 0); },
+        execute() { ${pass ? `setTimeout(() => window.__turnstile.callback("XXXX.DUMMY.TOKEN.XXXX"), 0);` : ""} },
         reset() {},
         remove() {},
       };`,
@@ -98,6 +99,22 @@ test("a bot check that never loads gives up and frees the menu", async ({ page }
   await expect(page.locator(".err")).toHaveText("The bot check didn't load. A content blocker might be stopping it.");
   await expect(page.getByRole("button", { name: "Choose…" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "Separate" })).toBeEnabled();
+});
+
+test("a challenge opens the menu if it was closed", async ({ page }) => {
+  await stubTurnstile(page, { pass: false });
+  await chooseSong(page);
+  await page.getByRole("button", { name: "Separate" }).click();
+  await expect.poll(() => page.evaluate(() => "__turnstile" in window)).toBe(true);
+  await page.getByRole("button", { name: "Close menu" }).click();
+  await expect(page.getByRole("button", { name: "Open menu" })).toBeVisible();
+
+  await page.evaluate(() => (window as unknown as { __turnstile: Record<string, () => void> }).__turnstile["before-interactive-callback"]());
+  await expect(page.getByRole("button", { name: "Close menu" })).toBeVisible();
+  await expect(page.locator(".separate-turnstile.challenge")).toHaveCount(1);
+
+  await page.evaluate(() => (window as unknown as { __turnstile: Record<string, () => void> }).__turnstile["after-interactive-callback"]());
+  await expect(page.locator(".separate-turnstile.challenge")).toHaveCount(0);
 });
 
 test.describe("with Turnstile", () => {

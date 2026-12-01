@@ -56,11 +56,17 @@ type TokenResult = { ok: true; token: string } | { ok: false; message: string };
 // The feedback form's options. The widget renders on the first separation and is reset after each token,
 // since a token is good once. It only shows itself when Cloudflare wants an
 // interaction.
-function useTurnstile(container: RefObject<HTMLDivElement | null>) {
+function useTurnstile(container: RefObject<HTMLDivElement | null>, onChallenge: () => void) {
   const widget = useRef<{ api: Turnstile; id: string } | null>(null);
   const pending = useRef<((result: TokenResult) => void) | null>(null);
   // True while Cloudflare shows a challenge to click.
   const [challenge, setChallenge] = useState(false);
+  // The widget keeps the callbacks it was rendered with, so it calls through
+  // this to reach the page's current one.
+  const onChallengeRef = useRef(onChallenge);
+  useEffect(() => {
+    onChallengeRef.current = onChallenge;
+  }, [onChallenge]);
 
   const settle = useCallback((result: TokenResult) => {
     setChallenge(false);
@@ -99,7 +105,12 @@ function useTurnstile(container: RefObject<HTMLDivElement | null>) {
         callback: (token) => settle({ ok: true, token }),
         "error-callback": () => settle({ ok: false, message: BOT_CHECK_FAILED }),
         "timeout-callback": () => settle({ ok: false, message: BOT_CHECK_FAILED }),
-        "before-interactive-callback": () => setChallenge(true),
+        // A challenge in a closed menu would sit in an inert, off-screen
+        // drawer until Turnstile timed out.
+        "before-interactive-callback": () => {
+          setChallenge(true);
+          onChallengeRef.current();
+        },
         "after-interactive-callback": () => setChallenge(false),
       });
       if (!id) return { ok: false, message: BOT_CHECK_UNAVAILABLE };
@@ -139,10 +150,11 @@ export interface Separation {
 
 /**
  * `open` is the page's openSong, so a separated song, or one already in the
- * cache, loads the same way as every other. `onFail` opens the menu, as the
- * desktop did, in case it was closed while the job ran.
+ * cache, loads the same way as every other. `showMenu` opens the menu in case
+ * it was closed while the job ran: on a failure, as the desktop did, and when
+ * Cloudflare wants the visitor to click.
  */
-export function useSeparation(open: (entry: CacheEntry) => Promise<void>, onFail: () => void): Separation {
+export function useSeparation(open: (entry: CacheEntry) => Promise<void>, showMenu: () => void): Separation {
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<Stage | null>(null);
@@ -153,7 +165,7 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, onFail
   // busy only changes on the next render, and a quick double tap lands before it.
   const running = useRef(false);
   const widgetRef = useRef<HTMLDivElement>(null);
-  const { getToken, challenge } = useTurnstile(widgetRef);
+  const { getToken, challenge } = useTurnstile(widgetRef, showMenu);
 
   useEffect(() => {
     if (!busy) return undefined;
@@ -207,9 +219,9 @@ export function useSeparation(open: (entry: CacheEntry) => Promise<void>, onFail
       await open(res.entry);
     } else if (!("canceled" in res)) {
       setError(res.message);
-      onFail();
+      showMenu();
     }
-  }, [file, getToken, open, onFail]);
+  }, [file, getToken, open, showMenu]);
 
   const elapsedSec = busy && stageStart ? Math.max(0, (now - stageStart) / 1000) : 0;
   const pct = Math.round(progress * 100);
