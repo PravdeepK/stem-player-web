@@ -8,6 +8,14 @@ from .contract import MAX_SONG_SECONDS, SeparationError
 
 SAMPLE_RATE = 44_100
 AAC_BITRATE = "192k"
+# The site takes mp3, wav, flac, m4a and mp4. ffmpeg's mov demuxer reads both
+# m4a and mp4, and names itself "mov,mp4,m4a,3gp,3g2,mj2". Only local files
+# may be opened, so a playlist-style input can't make ffmpeg read other paths
+# or URLs.
+DEMUXERS = "mp3,wav,flac,mov"
+ALLOWED_FORMATS = ("mp3", "wav", "flac", "mov,mp4,m4a,3gp,3g2,mj2")
+SAFE_INPUT = ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS]
+
 # Longest one stem's encode may take. A 10-minute stem takes a few seconds.
 ENCODE_CAP = 60
 
@@ -42,6 +50,8 @@ def parse_probe(output):
     streams = info.get("streams", [])
     if not any(stream.get("codec_type") == "audio" for stream in streams):
         raise SeparationError("decode", "the file has no audio")
+    if info.get("format", {}).get("format_name") not in ALLOWED_FORMATS:
+        raise SeparationError("decode", "the file isn't mp3, wav, flac, m4a or mp4")
     try:
         return float(info.get("format", {}).get("duration"))
     except (TypeError, ValueError):
@@ -50,7 +60,8 @@ def parse_probe(output):
 
 def probe_duration(path, run=subprocess.run):
     output = run_tool(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json", path],
+        ["ffprobe", "-v", "error", *SAFE_INPUT, "-show_entries", "format=format_name,duration:stream=codec_type",
+         "-of", "json", path],
         "decode",
         "the file couldn't be read as audio",
         timeout=30,
@@ -79,7 +90,7 @@ def decode_to_wav(src, dest, run=subprocess.run):
     """
     run_tool(
         [
-            "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src,
+            "ffmpeg", "-nostdin", "-v", "error", "-y", *SAFE_INPUT, "-i", src,
             "-map", "0:a:0", "-t", str(MAX_SONG_SECONDS + 1),
             "-ac", "2", "-ar", str(SAMPLE_RATE), "-c:a", "pcm_s16le", dest,
         ],
@@ -98,7 +109,7 @@ def decode_to_wav(src, dest, run=subprocess.run):
 def encode_stem(src, dest, run=subprocess.run, timeout=ENCODE_CAP):
     run_tool(
         [
-            "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src,
+            "ffmpeg", "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-f", "wav", "-i", src,
             "-c:a", "aac", "-b:a", AAC_BITRATE, "-movflags", "+faststart", dest,
         ],
         "write",

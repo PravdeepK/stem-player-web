@@ -31,8 +31,10 @@ def fake_run(stdout="", returncode=0):
     return run
 
 
-def probe_output(duration, streams=("audio",)):
-    fmt = {} if duration is None else {"duration": str(duration)}
+def probe_output(duration, streams=("audio",), format_name="mp3"):
+    fmt = {"format_name": format_name}
+    if duration is not None:
+        fmt["duration"] = str(duration)
     return json.dumps({"streams": [{"codec_type": kind} for kind in streams], "format": fmt})
 
 
@@ -71,13 +73,38 @@ def test_long_song_is_rejected_from_its_header():
         fake_run("not json"),
         fake_run(probe_output(30, streams=("video",))),
         fake_run(probe_output(30, streams=())),
+        fake_run(probe_output(30, format_name="ogg")),
+        fake_run(probe_output(30, format_name="matroska,webm")),
+        fake_run(probe_output(30, format_name=None)),
     ],
-    ids=["ffprobe fails", "garbage", "video only", "no streams"],
+    ids=["ffprobe fails", "garbage", "video only", "no streams", "ogg", "webm", "no format"],
 )
 def test_unreadable_files_are_decode_errors(run):
     with pytest.raises(SeparationError) as exc:
         audio.check_song("song.mp3", run=run)
     assert exc.value.code == "decode"
+
+
+@pytest.mark.parametrize("format_name", ["mp3", "wav", "flac", "mov,mp4,m4a,3gp,3g2,mj2"])
+def test_allowed_formats(format_name):
+    assert audio.probe_duration("song", run=fake_run(probe_output(30, format_name=format_name))) == 30
+
+
+def test_ffmpeg_only_opens_local_files_in_allowed_formats():
+    seen = []
+
+    def run(cmd, **_kwargs):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+    for step in (lambda: audio.probe_duration("s", run=run), lambda: audio.decode_to_wav("s", "d.wav", run=run)):
+        with pytest.raises(SeparationError):
+            step()
+    for cmd in seen:
+        # ffprobe takes the path last, ffmpeg after -i.
+        before_input = cmd[: cmd.index("-i") if "-i" in cmd else -1]
+        assert before_input[before_input.index("-protocol_whitelist") + 1] == "file"
+        assert before_input[before_input.index("-format_whitelist") + 1] == "mp3,wav,flac,mov"
 
 
 def test_a_hung_tool_is_a_timeout():
@@ -155,6 +182,38 @@ def test_real_round_trip(tmp_path):
     audio.encode_stem(str(wav), str(m4a))
     assert m4a.read_bytes()[4:8] == b"ftyp"
     assert audio.probe_duration(str(m4a)) == pytest.approx(1.5, abs=0.05)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("ext", ["flac", "m4a", "mp3"])
+def test_real_allowed_formats_decode(tmp_path, ext):
+    src = tmp_path / f"song.{ext}"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", str(src)], check=True)
+    audio.check_song(str(src))
+    assert audio.decode_to_wav(str(src), str(tmp_path / "song.wav")) == pytest.approx(1, abs=0.1)
+
+
+@needs_ffmpeg
+def test_real_ogg_is_refused(tmp_path):
+    src = tmp_path / "song.ogg"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", str(src)], check=True)
+    for step in (lambda: audio.check_song(str(src)), lambda: audio.decode_to_wav(str(src), str(tmp_path / "s.wav"))):
+        with pytest.raises(SeparationError) as exc:
+            step()
+        assert exc.value.code == "decode"
+
+
+@needs_ffmpeg
+def test_real_playlist_is_refused(tmp_path):
+    secret = tmp_path / "secret.wav"
+    write_tone(secret, 1)
+    playlist = tmp_path / "song.mp3"
+    playlist.write_text(f"#EXTM3U\n#EXTINF:1,\nfile://{secret}\n")
+    for step in (lambda: audio.check_song(str(playlist)),
+                 lambda: audio.decode_to_wav(str(playlist), str(tmp_path / "s.wav"))):
+        with pytest.raises(SeparationError) as exc:
+            step()
+        assert exc.value.code == "decode"
 
 
 @needs_ffmpeg

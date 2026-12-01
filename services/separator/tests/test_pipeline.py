@@ -38,7 +38,8 @@ class FakeTools:
         if step == self.fail:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed")
         if step == "probe":
-            out = json.dumps({"streams": [{"codec_type": "audio"}], "format": {"duration": str(self.seconds)}})
+            fmt = {"format_name": "mp3", "duration": str(self.seconds)}
+            out = json.dumps({"streams": [{"codec_type": "audio"}], "format": fmt})
             return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
         dest = cmd[-1]
         if step == "decode":
