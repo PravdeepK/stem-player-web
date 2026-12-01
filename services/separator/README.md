@@ -89,6 +89,10 @@ Modal bills a GPU container from boot until it scales down, so a job on its own 
   --song ~/Music/some-4-minute-song.mp3 --runs 3
 ```
 
+The values can live in `services/separator/.env`, which git ignores. Load them with `set -a; . ./.env; set +a` before running the script.
+
+On macOS with the python.org build of Python, the script's requests fail with `CERTIFICATE_VERIFY_FAILED`. Point it at certifi's bundle, which the venv already has through modal: put `SSL_CERT_FILE="$(.venv/bin/python -m certifi)"` in front of the command.
+
 Production starts with the kill switch on, and the worker refuses to start the GPU while it is, so delete `separation:paused` for the run and set it again afterwards:
 
 ```sh
