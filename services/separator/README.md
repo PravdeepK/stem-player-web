@@ -73,6 +73,8 @@ SEPARATOR_TOKEN="$(openssl rand -hex 32)"; echo "$SEPARATOR_TOKEN"
 
 The endpoint also sits behind Modal's proxy auth, which refuses a request before any container starts unless it carries a proxy auth token. Create one in the Modal dashboard under Settings, Proxy Auth Tokens. It comes as a token ID and a secret, which the site's production env takes as `SEPARATOR_PROXY_KEY` and `SEPARATOR_PROXY_SECRET`. The site sends them as the `Modal-Key` and `Modal-Secret` headers. The shared secret goes separately in `X-Separator-Token`, because Modal's proxy auth reads `Authorization` and the two shouldn't share it.
 
+`modal deploy` can print "Please add a payment method to use T4 GPU functions" and still exit 0, so check its output for "App deployed".
+
 The deploy prints the endpoint's URL, something like `https://<workspace>--stems-separator-separate.modal.run`, which is what the site's Modal client calls.
 
 The first deploy builds the GPU image, which downloads torch with its CUDA libraries (several GB) and the `htdemucs` weights (84 MB) and loads them once with the Hugging Face hub switched off, so a missing file fails the build instead of a job. Later deploys reuse the cached layers unless a lock file changes.
