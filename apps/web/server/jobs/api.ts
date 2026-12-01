@@ -32,6 +32,10 @@ import { isSeparationPaused, SEPARATION_LIMIT, takeDaily, upstashFromEnv, type R
 import { mockJobView, SeparatorError, separatorFromEnv, SeparatorTimeout, type Separator } from "../modal";
 import { storageFromEnv, type ObjectInfo, type Storage } from "../r2";
 import { memoryRedis } from "./memoryRedis";
+import { prefixKeys } from "./prefixRedis";
+
+// Every key a deploy other than production touches in the shared Upstash.
+export const PREVIEW_KEY_PREFIX = "preview:";
 
 // The request bodies are a handful of fields.
 const MAX_BODY_BYTES = 1024;
@@ -209,7 +213,9 @@ export function createJobsApi({
   // of a Vercel environment refuses instead: each instance would get its own
   // empty kill switch and limits.
   const onVercel = Boolean(env.VERCEL || env.VERCEL_ENV);
-  const redis = givenRedis !== undefined ? givenRedis : (upstashFromEnv(env, fetch) ?? (onVercel ? null : memoryRedis(now)));
+  const upstash = upstashFromEnv(env, fetch);
+  const shared = upstash && !production ? prefixKeys(upstash, PREVIEW_KEY_PREFIX) : upstash;
+  const redis = givenRedis !== undefined ? givenRedis : (shared ?? (onVercel ? null : memoryRedis(now)));
   const separator = givenSeparator !== undefined ? givenSeparator : separatorFromEnv(env, fetch);
 
   // Turnstile's answer has to name the separate action and one of the site's
