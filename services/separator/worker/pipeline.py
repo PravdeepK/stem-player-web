@@ -85,6 +85,15 @@ def discard_upload(bucket, job_id):
         traceback.print_exc()
 
 
+def mark_failed(jobs, job_id, code):
+    """Writes the failure if Redis lets it. The endpoint still answers with a
+    proper SeparateResponse when it can't, and the API acts on that."""
+    try:
+        jobs.failed(job_id, code)
+    except Exception:
+        traceback.print_exc()
+
+
 def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir, run=subprocess.run):
     """The endpoint: (HTTP status, SeparateResponse)."""
     if not check_token(authorization, secret):
@@ -120,10 +129,7 @@ def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir
         # that was already on its way when the switch went on.
         if is_paused(jobs):
             discard_upload(bucket, job_id)
-            try:
-                jobs.failed(job_id, "internal")
-            except Exception:
-                traceback.print_exc()
+            mark_failed(jobs, job_id, "internal")
             return 503, error_response("internal", "separation is paused")
 
         jobs.running(job_id, stage="queued", progress=0)
@@ -131,7 +137,7 @@ def handle_separate(body, authorization, *, secret, bucket, jobs, spawn, workdir
         return 200, started_response(song_hash)
     except SeparationError as exc:
         discard_upload(bucket, job_id)
-        jobs.failed(job_id, exc.code)
+        mark_failed(jobs, job_id, exc.code)
         return 200, error_response(exc.code, exc.message)
     except Exception:
         # R2 or Redis itself failing. The record may not be writable either,

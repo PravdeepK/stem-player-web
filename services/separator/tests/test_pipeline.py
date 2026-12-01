@@ -238,6 +238,19 @@ def test_missing_upload(jobs, redis, tmp_path):
     assert record(redis)["code"] == "internal"
 
 
+def test_a_failed_failure_write_still_answers(jobs, redis, tmp_path):
+    class Stuck(type(jobs)):
+        def failed(self, job_id, code):
+            raise ConnectionError("upstash is down")
+
+    stuck = Stuck(jobs.url, jobs.token, send=redis.send, clock=jobs.clock)
+    bucket = FakeBucket({upload_key(JOB_ID): SONG})
+    status, response, spawned = call(bucket, stuck, tmp_path, tools=FakeTools(seconds=700))
+    assert status == 200
+    assert response == {"ok": False, "code": "too_long", "message": "the song is over 10 minutes"}
+    assert spawned == []
+
+
 def test_storage_outage_is_a_500(jobs, tmp_path):
     class Down(FakeBucket):
         def exists(self, key):
